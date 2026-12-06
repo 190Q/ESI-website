@@ -651,6 +651,7 @@
     var i = _csActiveVar, d = _csVariants[i].data || (_csVariants[i].data = {});
     function gv(id) { var el = modal.querySelector('#'+id); return el ? el.value.trim() : ''; }
     d.name=gv('csVN_'+i); d.price=gv('csVP_'+i); d.stock=gv('csVS_'+i);
+    d.description=gv('csVD_'+i);
     d.max_quantity=gv('csVMQ_'+i); d.accepts_dirty_ep=gv('csVDE_'+i);
     d.spend_order=gv('csVSO_'+i); d.cooldown_type=gv('csVCT_'+i);
     d.cooldown_num=gv('csVCN_'+i); d.active=gv('csVA_'+i);
@@ -701,7 +702,7 @@
     h += '<input type="hidden" id="csF_cat" /><div class="ie-hint">Press <code>Space</code> or <code>Enter</code> to add \u00b7 <code>Backspace</code> on empty to remove last</div></div></div>';
 
     /* Description */
-    h += '<div class="ie-field ie-field--full"><label class="ie-label">Description</label><textarea id="csF_desc" class="ie-input ie-textarea" maxlength="500">'+esc(it.description||'')+'</textarea></div>';
+    h += '<div class="ie-field ie-field--full"><label class="ie-label" for="csF_desc">Description (Markdown)</label><textarea id="csF_desc" class="ie-input ie-textarea" maxlength="500">'+esc(it.description||'')+'</textarea></div>';
 
     /* Images: multi-upload */
     h += '<div class="ie-field ie-field--full" style="margin-bottom:18px"><label class="ie-label">Images <span class="ie-hint-inline">max 3</span></label>';
@@ -770,6 +771,8 @@
       h += '<div class="ie-section"><div class="ie-row">';
       h += '<div class="ie-field ie-field--wide"><label class="ie-label">Name</label><input id="csVN_'+i+'" class="ie-input" value="'+esc(d.name||'')+'" placeholder="Variant display name" maxlength="45" /></div>';
       h += '<div class="ie-field"><label class="ie-label">Active</label><select id="csVA_'+i+'" class="ie-input"><option value="true"'+_sel(d.active!=='false')+'>Yes</option><option value="false"'+_sel(d.active==='false')+'>No</option></select></div>';
+      h += '</div><div class="ie-row"><div class="ie-field ie-field--full"><label class="ie-label" for="csVD_'+i+'">Variant description (Markdown)</label>' +
+           '<textarea id="csVD_'+i+'" class="ie-input ie-textarea" maxlength="500" placeholder="Leave blank to use the item description">'+esc(d.description||'')+'</textarea></div>';
       h += '</div><div class="ie-row">';
       h += '<div class="ie-field"><label class="ie-label">Price (EP)</label><input id="csVP_'+i+'" type="text" inputmode="numeric" class="ie-input ie-num" value="'+_v(d.price,'')+'" maxlength="6" placeholder="0" /></div>';
       h += '<div class="ie-field"><label class="ie-label">Stock (blank\u00a0=\u00a0\u221e)</label><input id="csVS_'+i+'" type="text" inputmode="numeric" class="ie-input ie-num" value="'+_v(d.stock,'')+'" maxlength="6" placeholder="\u221e" /></div>';
@@ -1177,6 +1180,7 @@
           var vct=d.cooldown_type||'none', vcn=parseInt(d.cooldown_num||'1')||1;
           var vr = {
             label:v.label, name:(d.name||'').slice(0,45), type:gv('csF_type'),
+            description:(d.description||'').slice(0,500),
             price:_toInt(d.price), max_quantity:_toInt(d.max_quantity),
             accepts_dirty_ep:d.accepts_dirty_ep!=='false',
             spend_order:d.spend_order||'clean_first',
@@ -1234,6 +1238,7 @@
               var _ovP = _csParseCd(_ov.cooldown);
               var _ovS = _ovP.type==='none'?'':_ovP.type==='end_of_cycle'?'end_of_cycle':_ovP.type==='days'?String(_ovP.n):_ovP.type==='cycles'?_ovP.n+'c':'';
               if (!_eq(_cv.name, _ov.name) || !_eq(_cv.label, _ov.label) ||
+                  !_eq(_cv.description, _ov.description) ||
                   !_eq(_cv.price, _ov.price) ||
                   !_eq(_cv.max_quantity, _ov.max_quantity) ||
                   _cv.accepts_dirty_ep !== (_ov.accepts_dirty_ep !== false) ||
@@ -1316,7 +1321,7 @@
         subs.forEach(function(sv,idx){
           var scd = _csParseCd(sv.cooldown);
           _csVariants.push({id:'v'+Date.now()+'_'+idx, label:sv.label||('Variant '+(idx+1)),
-            data:{name:sv.name||'', price:_v(sv.price,''), stock:_v(sv.stock,''), max_quantity:_v(sv.max_quantity,''),
+            data:{name:sv.name||'', description:sv.description||'', price:_v(sv.price,''), stock:_v(sv.stock,''), max_quantity:_v(sv.max_quantity,''),
                   accepts_dirty_ep:sv.accepts_dirty_ep!==false?'true':'false', spend_order:sv.spend_order||'clean_first',
                   cooldown_type:scd.type, cooldown_num:String(scd.n), active:sv.active!==false?'true':'false'}});
         });

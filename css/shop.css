@@ -741,12 +741,14 @@
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+  max-height: 4.5em;
   overflow: hidden;
   padding-left: 10px;
   border-left: 2px solid var(--gold-dim);
 }
 .shop-card-desc--short {
   -webkit-line-clamp: 2;
+  max-height: 3em;
 }
 
 /* Metadata row (price, stock, type badge) */
@@ -1180,10 +1182,18 @@ input.cart-qty:focus {
   color: var(--text-muted-warm);
   line-height: 1.6;
   margin-bottom: 14px;
-  white-space: pre-wrap;
   padding-left: 12px;
   border-left: 2px solid var(--gold-dim);
 }
+
+:is(.shop-card-desc, .detail-full-desc) {
+  overflow-wrap: anywhere;
+}
+:is(.shop-card-desc, .detail-full-desc) > :first-child { margin-top: 0; }
+:is(.shop-card-desc, .detail-full-desc) > :last-child { margin-bottom: 0; }
+:is(.shop-card-desc, .detail-full-desc) :is(ul, ol) { padding-inline-start: 1.4em; }
+.detail-full-desc a { color: var(--gold-light); text-decoration: underline; }
+.detail-full-desc pre { overflow-x: auto; }
 
 /* Modal zone divider */
 .detail-divider {

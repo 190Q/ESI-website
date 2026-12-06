@@ -2073,6 +2073,7 @@
     if (!d) { _ieVariants[i].data = d = {}; }
     function gv(id) { var el = modal.querySelector('#' + id); return el ? el.value.trim() : ''; }
     d.name = gv('ieVarName_' + i);
+    d.description = gv('ieVarDesc_' + i);
     d.price = gv('ieVarPrice_' + i);
     d.stock = gv('ieVarStock_' + i);
     d.max_quantity = gv('ieVarMaxQty_' + i);
@@ -2277,6 +2278,7 @@
                 var _svCd = _parseCooldownUI(sv.cooldown);
                 return {
                   name: sv.name || '',
+                  description: sv.description || '',
                   price: _v(sv.price, ''),
                   stock: _v(sv.stock, ''),
                   max_quantity: _v(sv.max_quantity, ''),
@@ -2461,7 +2463,7 @@
     h += '</div>';
 
     // Description
-    h += '<div class="ie-field ie-field--full"><label class="ie-label">Description</label>' +
+    h += '<div class="ie-field ie-field--full"><label class="ie-label" for="ieDesc">Description (Markdown)</label>' +
          '<textarea id="ieDesc" class="ie-input ie-textarea" maxlength="500">' + esc(it.description || '') + '</textarea></div>';
 
     // Images: multi-upload
@@ -2610,6 +2612,8 @@
            '<option value="true"' + _sel(d.active !== 'false') + '>Yes</option>' +
            '<option value="false"' + _sel(d.active === 'false') + '>No</option></select></div>';
       h += '</div>';
+      h += '<div class="ie-row"><div class="ie-field ie-field--full"><label class="ie-label" for="ieVarDesc_' + i + '">Variant description (Markdown)</label>' +
+           '<textarea id="ieVarDesc_' + i + '" class="ie-input ie-textarea" maxlength="500" placeholder="Leave blank to use the item description">' + esc(d.description || '') + '</textarea></div></div>';
       h += '<div class="ie-row">';
       h += '<div class="ie-field"><label class="ie-label">Price</label>' +
            '<input id="ieVarPrice_' + i + '" type="text" inputmode="numeric" class="ie-input ie-num" value="' + _v(d.price, '') + '" maxlength="6" placeholder="0" /></div>';
@@ -2770,6 +2774,7 @@
         return {
           label: v.label,
           name: (d.name || '').slice(0, 45),
+          description: (d.description || '').slice(0, 500),
           type: gv('ieType'),
           price: d.price || '',
           stock: d.stock || '',

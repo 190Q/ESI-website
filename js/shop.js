@@ -66,6 +66,30 @@
       .replace(/&/g, '&amp;').replace(/</g, '&lt;')
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
+  function renderShopDescription(text, preview) {
+    if (!text) return '';
+    text = String(text);
+    if (typeof window.renderMarkdown !== 'function' || !window.DOMPurify || !window.DOMPurify.isSupported) {
+      return esc(text).replace(/\r?\n/g, '<br>');
+    }
+    return window.DOMPurify.sanitize(window.renderMarkdown(text), {
+      ALLOWED_TAGS: ['a', 'p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'ul', 'ol', 'li',
+        'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'hr', 'table', 'thead', 'tbody',
+        'tr', 'th', 'td', 'details', 'summary'],
+      ALLOWED_ATTR: ['href', 'target', 'rel'],
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false,
+      FORBID_TAGS: preview ? ['a', 'details', 'summary'] : [],
+    });
+  }
+  function itemDescription(item, variant) {
+    if (!variant && item.variants && item.variants.length === 1) variant = item.variants[0];
+    var text = variant && variant.description;
+    return typeof text === 'string' && text.trim() ? text : item.description;
+  }
+  function detailDescription(text) {
+    return text ? '<div class="detail-full-desc">' + renderShopDescription(text) + '</div>' : '';
+  }
   function num(n) { return Number(n || 0).toLocaleString(); }
   function disabledMessage() {
     var msg = String(_shopDisabledMessage || '').trim();
@@ -1430,7 +1454,7 @@
     html += '<div class="shop-card-body">';
     html += '<div class="shop-card-name">' + esc(item.name) + '</div>';
     html += '<div class="shop-card-divider"><span class="shop-card-divider-icon">' + _svg.diamond + '</span></div>';
-    html += '<div class="shop-card-desc">' + esc(item.description) + '</div>';
+    html += '<div class="shop-card-desc">' + renderShopDescription(itemDescription(item), true) + '</div>';
     if (isDonate) {
       html += '<div class="shop-card-meta"><span class="shop-card-price">1 LE = ' + _DONATE_LE_TO_EP + ' EP</span>';
       html += '<span class="shop-card-badge shop-card-badge--any">Earns Dirty EP</span>';
@@ -1506,7 +1530,7 @@
     html += '<div class="shop-card-body">';
     html += '<div class="shop-card-name">' + esc(a.item_name) + '</div>';
     html += '<div class="shop-card-divider"><span class="shop-card-divider-icon">\u2726</span></div>';
-    html += '<div class="shop-card-desc shop-card-desc--short">' + esc(a.item_description) + '</div>';
+    html += '<div class="shop-card-desc shop-card-desc--short">' + renderShopDescription(a.item_description, true) + '</div>';
     html += isActive
       ? '<div class="auction-timer" data-auction-ends="' + endsMs + '"></div>'
       : '<div class="auction-timer auction-timer--closed">Auction ended</div>';
@@ -1764,7 +1788,7 @@
     // Variant dropdown for multi-variant items
     if (_mIsMultiV) {
       html += '<div class="detail-variant-select">';
-      html += '<label class="detail-variant-label">Select Variant</label>';
+      html += '<label class="detail-variant-label" for="shopDetailVariant">Select Variant</label>';
       html += '<select class="detail-variant-dropdown" id="shopDetailVariant">';
       _mVariants.forEach(function (v, vi) {
         var vLabel = v.name || v.label;
@@ -1784,7 +1808,7 @@
       html += '</div>';
     }
 
-    if (item.description) html += '<div class="detail-full-desc">' + esc(item.description) + '</div>';
+    html += detailDescription(itemDescription(item, _mVariants[_mSelIdx]));
     var btnLabel = 'Add to Cart';
     // For multi-variant, disabled state is per-variant
     var _effStock = _mIsMultiV && _mSelIdx != null ? _mVariants[_mSelIdx].stock : item.stock;
@@ -1915,7 +1939,7 @@
     else html += '<div class="detail-img-wrap detail-img-wrap--empty">No Image</div>';
     html += _catBadges(auction.item_category);
     html += '<div class="shop-modal-title">' + esc(auction.item_name) + '</div>';
-    if (auction.item_description) html += '<div class="detail-full-desc">' + esc(auction.item_description) + '</div>';
+    html += detailDescription(auction.item_description);
 
     html += '<div class="detail-divider"><span class="detail-divider-icon">' + _svg.diamond + '</span></div>';
 
@@ -2405,7 +2429,7 @@
       else htmlLocked += '<div class="detail-img-wrap detail-img-wrap--empty">No Image</div>';
       htmlLocked += _catBadges(item.category);
       htmlLocked += '<div class="shop-modal-title">' + esc(item.name) + '</div>';
-      if (item.description) htmlLocked += '<div class="detail-full-desc">' + esc(item.description) + '</div>';
+      htmlLocked += detailDescription(itemDescription(item));
       htmlLocked += '<div class="shop-modal-actions">';
       htmlLocked += '<button class="shop-modal-btn shop-modal-btn--confirm" disabled>' + interactionBtnLabel() + '</button>';
       htmlLocked += '</div>';
@@ -2421,7 +2445,7 @@
     else html += '<div class="detail-img-wrap detail-img-wrap--empty">No Image</div>';
     html += _catBadges(item.category);
     html += '<div class="shop-modal-title">' + esc(item.name) + '</div>';
-    if (item.description) html += '<div class="detail-full-desc">' + esc(item.description) + '</div>';
+    html += detailDescription(itemDescription(item));
     html += '<label class="shop-modal-input-label">LE Amount</label>';
     html += '<div class="detail-bid-stepper">';
     html += '<button class="bid-step-btn" id="donDec" aria-label="Decrease amount">' + _svg.minus + '</button>';

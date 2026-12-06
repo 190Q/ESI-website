@@ -94,6 +94,24 @@ class CreatorShopTests(unittest.TestCase):
         self.addCleanup(self.valid_creator.stop)
         items.reload()
 
+    def test_variant_description_survives_admin_normalization_and_creator_approval(self):
+        description = "**Variant details**\n- First feature"
+        item = {
+            "id": "own-bin", "name": "Own bin", "description": "Default",
+            "price": 10, "variants": [{"price": 10}],
+        }
+        original = admin._build_item(item)
+        item["variants"][0]["description"] = description
+        edited = admin._build_item(item)
+        self.assertEqual(edited["variants"][0]["description"], description)
+        self.assertFalse(admin._items_semantically_equal(original, edited))
+
+        item["variants"].append({"description": "   "})
+        creator._coerce_item_types(item)
+        self.assertEqual(item["variants"][0]["description"], description)
+        self.assertIsNone(item["variants"][1]["description"])
+        self.assertEqual(item["description"], "Default")
+
     def test_creator_sees_only_their_own_restricted_items(self):
         own = items.get_items(tags={"squire"}, user_position=10, discord_id="owner")
         by_id = {item["id"]: item for item in own}

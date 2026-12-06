@@ -119,7 +119,7 @@ class CreatorShopBrowserTests(unittest.TestCase):
         elif path == "/api/admin/shop/state":
             data = {"shop_enabled": True, "is_parliament": True}
         elif path == "/api/admin/shop/items":
-            data = [{"id": "live", "name": "Live auction", "type": "auction", "active": True}]
+            data = self.creator_items
         elif path == "/api/admin/shop/bids/b1/remove":
             self.bids = []
             data = {"ok": True}
@@ -225,6 +225,55 @@ class CreatorShopBrowserTests(unittest.TestCase):
         page.wait_for_function("document.querySelector('#shopCartBadge').textContent === '0'")
         page.wait_for_timeout(1800)
         self.assertEqual(self.cart, [], self.calls)
+        self.assertEqual(self.errors, [])
+
+    def test_shop_description_follows_selected_variant(self):
+        self.bin_items[1].update(
+            description="Default details",
+            variants=[
+                {"name": "Standard", "price": 10},
+                {"name": "Deluxe", "price": 20, "description": "Deluxe details\nSecond line"},
+            ],
+        )
+        page = self.page
+        page.locator("#panel-shop").evaluate("(el) => el.classList.add('active')")
+        card = page.locator(".shop-card[data-item-id='normal-bin']")
+        self.assertEqual(card.locator(".shop-card-desc").inner_text(), "Default details")
+        card.click()
+        description = page.locator("#shopModal .detail-full-desc")
+        self.assertEqual(description.inner_text(), "Default details")
+        page.locator("#shopDetailVariant").select_option("1")
+        self.assertEqual(description.inner_text(), "Deluxe details\nSecond line")
+        page.locator("#shopDetailVariant").select_option("0")
+        self.assertEqual(description.inner_text(), "Default details")
+        self.assertEqual(self.errors, [])
+
+    def test_variant_description_editors_send_updates_and_clears(self):
+        self.creator_items.append({
+            "id": "normal-bin", "name": "Other item", "type": "bin", "active": True,
+            "category": "misc", "description": "Shared description", "price": 10,
+            "variants": [{"label": "Variant 1", "price": 10, "description": "**Old**"}],
+        })
+        page = self.page
+        page.locator("#panel-creator-studio").evaluate("(el) => el.classList.add('active')")
+        page.locator("[data-cs-edit='normal-bin']").click()
+        page.locator("#csVarTabs [data-vidx='0']").click()
+        self.assertEqual(page.locator("#csVD_0").input_value(), "**Old**")
+        page.locator("#csVD_0").fill("")
+        with page.expect_request("**/api/shop/creator/request-item") as request:
+            page.locator("#csFSubmit").click()
+        change = request.value.post_data_json["changes"]["variants"][0]
+        self.assertEqual(change["description"], "")
+        page.locator("#csFSubmit").wait_for(state="hidden")
+
+        page.locator("#panel-shop-admin").evaluate("(el) => el.classList.add('active')")
+        page.locator("[data-edit-item='normal-bin']").click()
+        page.locator("#ieVariantTabs [data-variant-idx='0']").click()
+        self.assertEqual(page.locator("#ieVarDesc_0").input_value(), "**Old**")
+        page.locator("#ieVarDesc_0").fill("**New**")
+        with page.expect_request("**/api/admin/shop/items/normal-bin") as request:
+            page.locator("#ieSubmit").click()
+        self.assertEqual(request.value.post_data_json["variants"][0]["description"], "**New**")
         self.assertEqual(self.errors, [])
 
     def test_owned_saved_items_are_removed_without_writing_during_maintenance(self):

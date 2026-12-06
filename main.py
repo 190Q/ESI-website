@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import time
+from http.cookiejar import DefaultCookiePolicy
 from urllib.parse import quote as _urlquote, unquote as _urlunquote
 
 import requests
@@ -109,6 +110,8 @@ def _load_wynnpiece_blocked_default_links():
 _WYNNPIECE_BLOCKED_DEFAULT_LINKS = _load_wynnpiece_blocked_default_links()
 
 _proxy_session = requests.Session()
+# Share the connection pool while keeping cookies scoped to each browser request.
+_proxy_session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
 _proxy_adapter = requests.adapters.HTTPAdapter(
     pool_connections=50,
     pool_maxsize=50,

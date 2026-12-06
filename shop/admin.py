@@ -1257,6 +1257,9 @@ def _sanitize_str(v, maxlen: int):
     s = (v or "").strip()[:maxlen]
     return s or None
 
+def _sanitize_description(value: object) -> str | None:
+    return _sanitize_str(value, 500) if isinstance(value, str) else None
+
 def _sanitize_digits(v, maxlen: int = 20) -> str | None:
     """Return only the digit characters of *v*, capped to *maxlen*."""
     s = ''.join(c for c in str(v or "") if c.isdigit())[:maxlen]
@@ -1353,7 +1356,7 @@ def _build_item(fields: dict) -> dict:
         "id":                    (fields.get("id") or "").strip(),
         "type":                  item_type,
         "name":                  _sanitize_str(fields.get("name"), 45) or "",
-        "description":           _sanitize_str(fields.get("description"), 500),
+        "description":           _sanitize_description(fields.get("description")),
         "images":                _parse_images(fields.get("images")),
         "category":              _parse_categories(fields.get("category")),
         "accepts_dirty_ep":      _raw_accepts_dirty,
@@ -1434,6 +1437,7 @@ def _build_item(fields: dict) -> dict:
             sanitized_variants.append({
                 "label":            _sanitize_str(sv.get("label"), 30) or "Variant",
                 "name":             _sanitize_str(sv.get("name"), 45) or "",
+                "description":      _sanitize_description(sv.get("description")),
                 "price":            _sv_price if item_type != "donate" else None,
                 "stock":            _cap_int(sv.get("stock"), 999_999),
                 "max_quantity":     _cap_int(sv.get("max_quantity"), 99),
@@ -1479,7 +1483,7 @@ def _collapse_default_single_variant(item: dict) -> dict:
         return out
     v_name = (v.get("name") or "").strip()
     v_label = (v.get("label") or "").strip().lower()
-    if v_name:
+    if v_name or v.get("description"):
         return out
     if v_label not in ("", "variant", "variant 1"):
         return out
