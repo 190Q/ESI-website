@@ -12,13 +12,14 @@
   function applyBulkData(data) {
     window.playtimeCache = data.members;
     window.guildStatsCache = data.guild || {};
-    // stash it so it has something to show if the server goes down later
-    DataCache.writeCache('/api/guild/activity', data);
   }
 
   function fetchBulkPlaytime() {
     return fetch('/api/guild/activity')
-      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
       .then(function (data) {
         // server says it's still computing, try again
         if (!data || data.ready === false) {
@@ -29,6 +30,7 @@
           return false;
         }
         applyBulkData(data);
+        DataCache.writeCache('/api/guild/activity', data);
         return true;
       })
       .catch(function () {

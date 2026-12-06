@@ -1,23 +1,59 @@
 import { useEffect } from 'react'
 
+const bootstrapScripts = ['data-cache.js', 'toast.js', 'popup.js']
+const dashboardScripts = [
+  'activity_prefetch.js',
+  'purify.min.js',
+  'html2canvas.min.js',
+  'jszip.min.js',
+  'download-views.js',
+  'auth-gate.js',
+  'app.js',
+  'themes.js',
+  'graph-shared.js',
+  'custom-select.js',
+  'player.js',
+  'guild.js',
+  'bot.js',
+  'inactivity.js',
+  'promotions.js',
+  'guild-health.js',
+  'events.js',
+  'events-public.js',
+  'shop.js',
+  'shop-admin.js',
+  'guild-info.js',
+  'creator-studio.js',
+  'pinned-banner.js',
+  'legal.js',
+]
+
 function loadScript(src) {
   return new Promise((resolve, reject) => {
     const script = document.createElement('script')
     script.src = src
     script.onload = resolve
-    script.onerror = reject
+    script.onerror = () => reject(new Error(`Could not load ${src}`))
     document.body.appendChild(script)
   })
 }
 
 export default function useScriptLoader() {
   useEffect(() => {
-    ;(async () => {
-      await loadScript('/js/data-cache.js')
-      await loadScript('/js/toast.js')
-      await loadScript('/js/popup.js')
+    // Fetch concurrently while preserving execution order and stopping on a missing script.
+    for (const name of [...bootstrapScripts, ...dashboardScripts]) {
+      const link = document.createElement('link')
+      link.rel = 'preload'
+      link.as = 'script'
+      link.href = `/js/${name}`
+      document.head.appendChild(link)
+    }
 
-      // Inline bootstrap (originally between toast.js and activity_prefetch.js)
+    ;(async () => {
+      for (const name of bootstrapScripts) {
+        await loadScript(`/js/${name}`)
+      }
+
       window.aspectsDataPromise = window.DataCache.cachedFetch('/api/guild/aspects')
         .then(function (result) { window.aspectsData = result.data })
         .catch(function () { window.aspectsData = { total_aspects: 0, members: {} } })
@@ -26,30 +62,9 @@ export default function useScriptLoader() {
         .then(function (result) { window.esiPointsData = result.data })
         .catch(function () { window.esiPointsData = { available: false } })
 
-      await loadScript('/js/activity_prefetch.js')
-      await loadScript('/js/purify.min.js')
-      await loadScript('/js/html2canvas.min.js')
-      await loadScript('/js/jszip.min.js')
-      await loadScript('/js/download-views.js')
-      await loadScript('/js/auth-gate.js')
-      await loadScript('/js/app.js')
-      await loadScript('/js/themes.js')
-      await loadScript('/js/graph-shared.js')
-      await loadScript('/js/custom-select.js')
-      await loadScript('/js/player.js')
-      await loadScript('/js/guild.js')
-      await loadScript('/js/bot.js')
-      await loadScript('/js/inactivity.js')
-      await loadScript('/js/promotions.js')
-      await loadScript('/js/guild-health.js')
-      await loadScript('/js/events.js')
-      await loadScript('/js/events-public.js')
-      await loadScript('/js/shop.js')
-      await loadScript('/js/shop-admin.js')
-      await loadScript('/js/guild-info.js')
-      await loadScript('/js/creator-studio.js')
-      await loadScript('/js/pinned-banner.js')
-      await loadScript('/js/legal.js')
-    })()
+      for (const name of dashboardScripts) {
+        await loadScript(`/js/${name}`)
+      }
+    })().catch(error => console.error('Dashboard startup failed', error))
   }, [])
 }

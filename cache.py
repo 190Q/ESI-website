@@ -9,6 +9,7 @@ and exposes the results via HTTP for the routes service.
 import os
 import threading
 import sqlite3 as _sqlite3
+from contextlib import closing
 from time import time, sleep
 from flask import Flask, jsonify
 
@@ -23,7 +24,7 @@ app = Flask(__name__)
 
 # in-process cache
 
-_bulk_playtime_cache = {"data": None, "debug": None, "ts": 0}
+_bulk_playtime_cache = {"data": None, "json": None, "debug": None, "ts": 0}
 _bulk_playtime_lock  = threading.Lock()
 
 # Parsed playtime snapshots, keyed by (path, mtime, size). Snapshots from past
@@ -58,6 +59,13 @@ _GRAID_ROLLBACK_MATCH_PERCENT = _parse_int_env("ESI_GRAID_ROLLBACK_MATCH_PERCENT
 
 # bulk computation (transplanted verbatim from server.py)
 
+def _publish_bulk_playtime(data, debug=None):
+    # The bulk endpoint serves this same snapshot until the next refresh.
+    payload = app.json.response(data).get_data()
+    with _bulk_playtime_lock:
+        _bulk_playtime_cache.update(data=data, json=payload, debug=debug, ts=time())
+
+
 def _compute_bulk_playtime():
     """Crunches playtime + stat deltas for every guild member and caches the result."""
     from datetime import datetime as _dt
@@ -65,34 +73,22 @@ def _compute_bulk_playtime():
     from concurrent.futures import ThreadPoolExecutor
 
     _latest_db = _get_latest_api_db()
-    if not _latest_db:
-        _bulk_playtime_cache["data"] = {
-            "members": {},
-            "guild": {
-                "dates": [], "metricDates": [], "playerCount": [],
-                "wars": [], "guildRaids": [], "newMembers": [],
-                "totalMembers": [], "overflowMembers": [],
-            },
-        }
-        _bulk_playtime_cache["ts"] = time()
-        return
-
-    conn = _sqlite3.connect(_latest_db)
-    member_rows = conn.execute(
-        "SELECT username, uuid FROM player_stats WHERE UPPER(guild_prefix) = 'ESI' ORDER BY username"
-    ).fetchall()
-    conn.close()
+    member_rows = []
+    if _latest_db:
+        with closing(_sqlite3.connect(_latest_db)) as conn:
+            member_rows = conn.execute(
+                "SELECT username, uuid FROM player_stats WHERE UPPER(guild_prefix) = 'ESI' ORDER BY username"
+            ).fetchall()
 
     if not member_rows:
-        _bulk_playtime_cache["data"] = {
+        _publish_bulk_playtime({
             "members": {},
             "guild": {
                 "dates": [], "metricDates": [], "playerCount": [],
                 "wars": [], "guildRaids": [], "newMembers": [],
                 "totalMembers": [], "overflowMembers": [],
             },
-        }
-        _bulk_playtime_cache["ts"] = time()
+        })
         return
 
     usernames = [r[0] for r in member_rows if r[0]]
@@ -1176,39 +1172,37 @@ def _compute_bulk_playtime():
         "overflowMembers": overflow_members,
     }
 
-    with _bulk_playtime_lock:
-        _bulk_playtime_cache["data"] = {"members": members, "guild": guild_data}
-        _bulk_playtime_cache["debug"] = {
-            "rules": {
-                "resetSpikeThresholds": RESET_SPIKE_MIN_BY_METRIC,
-                "graidInvalidDayRule": {
-                    "maxGraidsPerDay": _MAX_GRAIDS_PER_DAY,
-                    "extremeDeltaThreshold": _GRAID_EXTREME_DELTA_THRESHOLD,
-                    "minExtremeUsersForInvalidDay": _GRAID_INVALID_DAY_MIN_EXTREME_USERS,
-                },
+    debug = {
+        "rules": {
+            "resetSpikeThresholds": RESET_SPIKE_MIN_BY_METRIC,
+            "graidInvalidDayRule": {
+                "maxGraidsPerDay": _MAX_GRAIDS_PER_DAY,
+                "extremeDeltaThreshold": _GRAID_EXTREME_DELTA_THRESHOLD,
+                "minExtremeUsersForInvalidDay": _GRAID_INVALID_DAY_MIN_EXTREME_USERS,
             },
-            "members": debug_members,
-            "guild": {
-                "invalidGuildRaidDays": list(invalid_graid_days),
-                "intervals": [
-                    row for row in debug_guild_intervals
-                    if (
-                        row.get("guildRaidsRawDelta", 0) > 0
-                        or row.get("guildRaidsAppliedDelta", 0) > 0
-                        or row.get("skippedMissing", 0) > 0
-                        or row.get("skippedApiGap", 0) > 0
-                        or row.get("skippedApiOff", 0) > 0
-                        or row.get("skippedOffsetSwitch", 0) > 0
-                        or row.get("skippedReactivation", 0) > 0
-                    )
-                ],
-                "dailyGuildRaids": [
-                    {"date": metric_dates[i], "value": int(guild_raids[i])}
-                    for i in range(min(len(metric_dates), len(guild_raids)))
-                ],
-            },
-        }
-        _bulk_playtime_cache["ts"] = time()
+        },
+        "members": debug_members,
+        "guild": {
+            "invalidGuildRaidDays": list(invalid_graid_days),
+            "intervals": [
+                row for row in debug_guild_intervals
+                if (
+                    row.get("guildRaidsRawDelta", 0) > 0
+                    or row.get("guildRaidsAppliedDelta", 0) > 0
+                    or row.get("skippedMissing", 0) > 0
+                    or row.get("skippedApiGap", 0) > 0
+                    or row.get("skippedApiOff", 0) > 0
+                    or row.get("skippedOffsetSwitch", 0) > 0
+                    or row.get("skippedReactivation", 0) > 0
+                )
+            ],
+            "dailyGuildRaids": [
+                {"date": metric_dates[i], "value": int(guild_raids[i])}
+                for i in range(min(len(metric_dates), len(guild_raids)))
+            ],
+        },
+    }
+    _publish_bulk_playtime({"members": members, "guild": guild_data}, debug)
 
 
 # background threads
@@ -1277,9 +1271,9 @@ def cache_status():
 @app.route("/cache/activity")
 def cache_activity():
     with _bulk_playtime_lock:
-        data = _bulk_playtime_cache["data"]
-    if data:
-        return jsonify(data)
+        payload = _bulk_playtime_cache["json"]
+    if payload is not None:
+        return app.response_class(payload, mimetype="application/json")
     return jsonify({"members": {}, "guild": {}})
 
 
