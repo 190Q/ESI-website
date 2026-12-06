@@ -702,7 +702,7 @@
     h += '<input type="hidden" id="csF_cat" /><div class="ie-hint">Press <code>Space</code> or <code>Enter</code> to add \u00b7 <code>Backspace</code> on empty to remove last</div></div></div>';
 
     /* Description */
-    h += '<div class="ie-field ie-field--full"><label class="ie-label" for="csF_desc">Description (Markdown)</label><textarea id="csF_desc" class="ie-input ie-textarea" maxlength="500">'+esc(it.description||'')+'</textarea></div>';
+    h += '<div class="ie-field ie-field--full"><label class="ie-label" for="csF_desc">Description</label><textarea id="csF_desc" class="ie-input ie-textarea" maxlength="500">'+esc(it.description||'')+'</textarea></div>';
 
     /* Images: multi-upload */
     h += '<div class="ie-field ie-field--full" style="margin-bottom:18px"><label class="ie-label">Images <span class="ie-hint-inline">max 3</span></label>';
@@ -771,7 +771,7 @@
       h += '<div class="ie-section"><div class="ie-row">';
       h += '<div class="ie-field ie-field--wide"><label class="ie-label">Name</label><input id="csVN_'+i+'" class="ie-input" value="'+esc(d.name||'')+'" placeholder="Variant display name" maxlength="45" /></div>';
       h += '<div class="ie-field"><label class="ie-label">Active</label><select id="csVA_'+i+'" class="ie-input"><option value="true"'+_sel(d.active!=='false')+'>Yes</option><option value="false"'+_sel(d.active==='false')+'>No</option></select></div>';
-      h += '</div><div class="ie-row"><div class="ie-field ie-field--full"><label class="ie-label" for="csVD_'+i+'">Variant description (Markdown)</label>' +
+      h += '</div><div class="ie-row"><div class="ie-field ie-field--full"><label class="ie-label" for="csVD_'+i+'">Variant description</label>' +
            '<textarea id="csVD_'+i+'" class="ie-input ie-textarea" maxlength="500" placeholder="Leave blank to use the item description">'+esc(d.description||'')+'</textarea></div>';
       h += '</div><div class="ie-row">';
       h += '<div class="ie-field"><label class="ie-label">Price (EP)</label><input id="csVP_'+i+'" type="text" inputmode="numeric" class="ie-input ie-num" value="'+_v(d.price,'')+'" maxlength="6" placeholder="0" /></div>';

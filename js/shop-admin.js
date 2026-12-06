@@ -2463,7 +2463,7 @@
     h += '</div>';
 
     // Description
-    h += '<div class="ie-field ie-field--full"><label class="ie-label" for="ieDesc">Description (Markdown)</label>' +
+    h += '<div class="ie-field ie-field--full"><label class="ie-label" for="ieDesc">Description</label>' +
          '<textarea id="ieDesc" class="ie-input ie-textarea" maxlength="500">' + esc(it.description || '') + '</textarea></div>';
 
     // Images: multi-upload
@@ -2612,7 +2612,7 @@
            '<option value="true"' + _sel(d.active !== 'false') + '>Yes</option>' +
            '<option value="false"' + _sel(d.active === 'false') + '>No</option></select></div>';
       h += '</div>';
-      h += '<div class="ie-row"><div class="ie-field ie-field--full"><label class="ie-label" for="ieVarDesc_' + i + '">Variant description (Markdown)</label>' +
+      h += '<div class="ie-row"><div class="ie-field ie-field--full"><label class="ie-label" for="ieVarDesc_' + i + '">Variant description</label>' +
            '<textarea id="ieVarDesc_' + i + '" class="ie-input ie-textarea" maxlength="500" placeholder="Leave blank to use the item description">' + esc(d.description || '') + '</textarea></div></div>';
       h += '<div class="ie-row">';
       h += '<div class="ie-field"><label class="ie-label">Price</label>' +
