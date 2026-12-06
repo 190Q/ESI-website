@@ -141,10 +141,16 @@ class CreatorShopTests(unittest.TestCase):
             mock.patch.object(shop_bin, "get_user_cycle_position", return_value=10),
             mock.patch.object(shop_bin, "build_user_tags", return_value={"squire"}),
             mock.patch.object(shop_bin, "fetch_ep_balance", return_value={}),
+            mock.patch.object(shop_bin, "_load_json_file", return_value={
+                "owner": {"username": "Sample_Manager"},
+                "other": {"username": "A Display Name"},
+            }),
         ):
             by_id = {item["id"]: item for item in shop_bin.list_bin_items(["role"], "owner")["items"]}
         self.assertTrue(by_id["own-hidden"]["visibility_blocked"])
         self.assertTrue(by_id["own-hidden"]["is_own_item"])
+        self.assertEqual(by_id["own-hidden"]["listing_manager_username"], "Sample_Manager")
+        self.assertIsNone(by_id["other-bin"]["listing_manager_username"])
         self.assertNotIn("other-hidden", by_id)
 
     def test_restricted_auction_listing_preserves_creator_and_admin_access(self):
@@ -153,11 +159,13 @@ class CreatorShopTests(unittest.TestCase):
             mock.patch.object(auction, "get_user_cycle_position", return_value=10),
             mock.patch.object(auction, "build_user_tags", return_value={"squire"}),
             mock.patch.object(auction, "fetch_ep_balance", return_value={}),
+            mock.patch.object(auction, "_load_json_file", return_value={"owner": "Sample_Manager"}),
         ):
             own = auction.list_auctions("owner", ["role"])["auctions"]
             self.assertEqual([a["auction_id"] for a in own], ["a-own"])
             self.assertTrue(own[0]["visibility_blocked"])
             self.assertTrue(own[0]["is_own_item"])
+            self.assertEqual(own[0]["listing_manager_username"], "Sample_Manager")
             self.assertEqual(auction.list_auctions("", ["role"])["auctions"], [])
             self.assertEqual(len(auction.list_auctions("owner", ["role"], True)["auctions"]), 2)
 

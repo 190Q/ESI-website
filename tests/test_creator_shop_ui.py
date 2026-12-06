@@ -230,6 +230,7 @@ class CreatorShopBrowserTests(unittest.TestCase):
     def test_shop_description_follows_selected_variant(self):
         self.bin_items[1].update(
             description="Default details",
+            listing_manager_username="Sample_Manager",
             variants=[
                 {"name": "Standard", "price": 10},
                 {"name": "Deluxe", "price": 20, "description": "Deluxe details\nSecond line"},
@@ -242,10 +243,26 @@ class CreatorShopBrowserTests(unittest.TestCase):
         card.click()
         description = page.locator("#shopModal .detail-full-desc")
         self.assertEqual(description.inner_text(), "Default details")
+        manager = page.locator("#shopModal .detail-full-desc + .detail-listing-manager")
+        self.assertEqual(manager.inner_text(), "Listing managed by Sample_Manager")
+        self.assertEqual(manager.locator("strong").inner_text(), "Listing managed by")
         page.locator("#shopDetailVariant").select_option("1")
         self.assertEqual(description.inner_text(), "Deluxe details\nSecond line")
+        self.assertEqual(manager.inner_text(), "Listing managed by Sample_Manager")
         page.locator("#shopDetailVariant").select_option("0")
         self.assertEqual(description.inner_text(), "Default details")
+        self.assertEqual(self.errors, [])
+
+    def test_auction_attribution_uses_its_own_manager(self):
+        self.auctions[0].update(item_description="Auction details", listing_manager_username="Sample_Auction")
+        page = self.page
+        page.locator("#panel-shop").evaluate("(el) => el.classList.add('active')")
+        page.locator(".shop-card[data-auction-id='a1']").click()
+        manager = page.locator("#shopModal .detail-full-desc + .detail-listing-manager")
+        self.assertEqual(manager.inner_text(), "Listing managed by Sample_Auction")
+        page.locator("#shopModal .modal-close").click()
+        page.locator(".shop-card[data-auction-id='a2']").click()
+        self.assertEqual(page.locator("#shopModal .detail-listing-manager").count(), 0)
         self.assertEqual(self.errors, [])
 
     def test_variant_description_editors_send_updates_and_clears(self):

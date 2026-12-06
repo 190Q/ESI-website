@@ -1195,6 +1195,12 @@ input.cart-qty:focus {
 .detail-full-desc a { color: var(--gold-light); text-decoration: underline; }
 .detail-full-desc pre { overflow-x: auto; }
 
+.detail-listing-manager {
+  margin: 0 0 14px;
+  color: var(--text-muted-warm);
+  font-size: 0.88rem;
+}
+
 /* Modal zone divider */
 .detail-divider {
   display: flex;

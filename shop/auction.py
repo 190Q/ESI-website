@@ -17,7 +17,7 @@ from shop.ep_balance import (
     resolve_uuid_for_user, fetch_ep_balance, resolve_spend, InsufficientFunds,
     _ensure_ep_reservations_table,
 )
-from shop.items import get_item, get_item_unfiltered, _is_visible, _is_item_creator
+from shop.items import get_item, get_item_unfiltered, _is_visible, _is_item_creator, listing_manager_username
 from shop.bin import build_user_tags, PurchaseError, _get_cycle_id, _get_cycle_bounds
 from shop.cycle_announcement import announce_previous_cycle_if_due
 from shop.leaderboard import get_user_cycle_position
@@ -359,6 +359,7 @@ def list_auctions(discord_id: str, user_roles: list | None = None,
                 (cutoff,),
             ).fetchall()
 
+            username_matches = _load_json_file(_USERNAME_MATCHES_JSON) if rows else {}
             for row in rows:
                 aid = row["auction_id"]
 
@@ -406,6 +407,7 @@ def list_auctions(discord_id: str, user_roles: list | None = None,
                     "item_name":        item.get("name", ""),
                     "item_image":       (item.get("images") or [""])[0],
                     "item_description": item.get("description", ""),
+                    "listing_manager_username": listing_manager_username(item, username_matches),
                     "current_highest_bid": row["current_highest_bid"],
                     "current_highest_bidder_uuid": row["current_highest_bidder_uuid"],
                     "status":           row["status"],
