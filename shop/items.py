@@ -166,6 +166,17 @@ def _has_valid_creator(item: dict) -> bool:
 def _is_item_creator(item: dict, discord_id: str) -> bool:
     return bool(discord_id and item.get("creator_discord_id") == discord_id)
 
+def listing_manager_username(item: dict, username_matches: dict) -> str | None:
+    """Return the listing creator's public Minecraft username, when linked."""
+    creator_id = item.get("creator_discord_id")
+    if not creator_id or not isinstance(username_matches, dict):
+        return None
+    entry = username_matches.get(str(creator_id))
+    username = entry.get("username") if isinstance(entry, dict) else entry
+    if not isinstance(username, str) or username == str(creator_id):
+        return None
+    return username if re.fullmatch(r"[A-Za-z0-9_]{1,16}", username) else None
+
 def _is_visible(item: dict, tags: set | None,
                 user_position: int | None = None) -> bool:
     """Check whether a user with *tags* is allowed to see *item*.

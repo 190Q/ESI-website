@@ -87,8 +87,12 @@
     var text = variant && variant.description;
     return typeof text === 'string' && text.trim() ? text : item.description;
   }
-  function detailDescription(text) {
-    return text ? '<div class="detail-full-desc">' + renderShopDescription(text) + '</div>' : '';
+  function detailDescription(text, managerUsername) {
+    var html = text ? '<div class="detail-full-desc">' + renderShopDescription(text) + '</div>' : '';
+    if (managerUsername) {
+      html += '<p class="detail-listing-manager"><strong>Listing managed by</strong> ' + esc(managerUsername) + '</p>';
+    }
+    return html;
   }
   function num(n) { return Number(n || 0).toLocaleString(); }
   function disabledMessage() {
@@ -1808,7 +1812,7 @@
       html += '</div>';
     }
 
-    html += detailDescription(itemDescription(item, _mVariants[_mSelIdx]));
+    html += detailDescription(itemDescription(item, _mVariants[_mSelIdx]), item.listing_manager_username);
     var btnLabel = 'Add to Cart';
     // For multi-variant, disabled state is per-variant
     var _effStock = _mIsMultiV && _mSelIdx != null ? _mVariants[_mSelIdx].stock : item.stock;
@@ -1939,7 +1943,7 @@
     else html += '<div class="detail-img-wrap detail-img-wrap--empty">No Image</div>';
     html += _catBadges(auction.item_category);
     html += '<div class="shop-modal-title">' + esc(auction.item_name) + '</div>';
-    html += detailDescription(auction.item_description);
+    html += detailDescription(auction.item_description, auction.listing_manager_username);
 
     html += '<div class="detail-divider"><span class="detail-divider-icon">' + _svg.diamond + '</span></div>';
 
@@ -2429,7 +2433,7 @@
       else htmlLocked += '<div class="detail-img-wrap detail-img-wrap--empty">No Image</div>';
       htmlLocked += _catBadges(item.category);
       htmlLocked += '<div class="shop-modal-title">' + esc(item.name) + '</div>';
-      htmlLocked += detailDescription(itemDescription(item));
+      htmlLocked += detailDescription(itemDescription(item), item.listing_manager_username);
       htmlLocked += '<div class="shop-modal-actions">';
       htmlLocked += '<button class="shop-modal-btn shop-modal-btn--confirm" disabled>' + interactionBtnLabel() + '</button>';
       htmlLocked += '</div>';
@@ -2445,7 +2449,7 @@
     else html += '<div class="detail-img-wrap detail-img-wrap--empty">No Image</div>';
     html += _catBadges(item.category);
     html += '<div class="shop-modal-title">' + esc(item.name) + '</div>';
-    html += detailDescription(itemDescription(item));
+    html += detailDescription(itemDescription(item), item.listing_manager_username);
     html += '<label class="shop-modal-input-label">LE Amount</label>';
     html += '<div class="detail-bid-stepper">';
     html += '<button class="bid-step-btn" id="donDec" aria-label="Decrease amount">' + _svg.minus + '</button>';

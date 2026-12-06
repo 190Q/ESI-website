@@ -4,9 +4,12 @@ import sys
 import uuid as _uuid_mod
 from datetime import datetime as _dt, timezone as _tz, timedelta as _td
 
-from config import _SHOP_DB, _CLIENT_CONFIG
+from config import _SHOP_DB, _CLIENT_CONFIG, _USERNAME_MATCHES_JSON, _load_json_file
 from shop.ep_balance import resolve_uuid_for_user, fetch_ep_balance, resolve_spend, InsufficientFunds
-from shop.items import get_items, get_item, parse_duration, reload as _reload_items, _is_item_creator
+from shop.items import (
+    get_items, get_item, parse_duration, reload as _reload_items, _is_item_creator,
+    listing_manager_username,
+)
 from shop.leaderboard import get_user_cycle_position
 
 
@@ -131,12 +134,16 @@ def list_bin_items(user_roles: list, discord_id: str,
         "reserved_clean": 0, "reserved_dirty": 0,
     }
 
+    username_matches = _load_json_file(_USERNAME_MATCHES_JSON) if bin_items else {}
     enriched = []
     for item in bin_items:
         cd = check_cooldown(mc_uuid, item) if mc_uuid else {
             "on_cooldown": False, "cooldown_ends_at": None,
         }
-        enriched.append({**item, **cd})
+        enriched.append({
+            **item, **cd,
+            "listing_manager_username": listing_manager_username(item, username_matches),
+        })
 
     # Full item order (all types) so the frontend can interleave auctions
     item_order = [i["id"] for i in all_items if "id" in i]
