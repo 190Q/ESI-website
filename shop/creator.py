@@ -22,7 +22,7 @@ from shop.ep_balance import resolve_uuid_for_user
 from shop.admin import (
     _log_admin_action, _json_write_lock, _atomic_write_json,
     _invalidate_users_cache, admin_set_override,
-    is_shop_banned, _restore_stock,
+    is_shop_banned, _restore_stock, _sanitize_description,
 )
 from shop.auction import _resolve_discord_id_for_uuid, _dm_card_in_background
 
@@ -702,6 +702,9 @@ def _coerce_item_types(item: dict) -> None:
     so that creator-submitted string values (e.g. ``"3"``) become real ints
     in the JSON catalogue.
     """
+    if "description" in item:
+        item["description"] = _sanitize_description(item["description"])
+
     for field in ("price", "stock", "max_quantity", "starting_bid",
                   "min_increment", "duration_hours", "anti_snipe_seconds",
                   "winner_count"):
@@ -728,6 +731,8 @@ def _coerce_item_types(item: dict) -> None:
         for v in variants:
             if not isinstance(v, dict):
                 continue
+            if "description" in v:
+                v["description"] = _sanitize_description(v["description"])
             for vf in ("price", "stock", "max_quantity"):
                 if vf in v:
                     v[vf] = _safe_int(v[vf])
