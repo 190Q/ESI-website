@@ -704,6 +704,8 @@ def _coerce_item_types(item: dict) -> None:
     """
     if "description" in item:
         item["description"] = _sanitize_description(item["description"])
+    if "auto_renew_enabled" in item:
+        item["auto_renew_enabled"] = item.get("type") == "bin" and item["auto_renew_enabled"] is True
 
     for field in ("price", "stock", "max_quantity", "starting_bid",
                   "min_increment", "duration_hours", "anti_snipe_seconds",
@@ -1253,6 +1255,16 @@ def _resolve_creator_username(discord_id: str) -> str:
     except Exception:
         pass
     return discord_id
+
+
+def item_seller_name(item: dict, names: dict) -> str:
+    creator_id = item.get("creator_discord_id")
+    if not creator_id:
+        return "Empire of Sindria"
+    if creator_id not in names:
+        name = _resolve_creator_username(creator_id)
+        names[creator_id] = name if name != creator_id else "Unknown creator"
+    return names[creator_id]
 
 
 # Creator's own items

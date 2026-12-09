@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
-from shop import admin, auction, creator, items
+from shop import admin, auction, creator, items, renewals
 from shop import bin as shop_bin
 
 
@@ -199,6 +199,63 @@ class CreatorShopTests(unittest.TestCase):
             self.assertEqual(result["item_id"], "own-bin")
             bid = auction.place_bid("buyer", [], "a-own", 10)
             self.assertEqual(bid["amount"], 10)
+
+    def test_opt_in_renews_once_at_thirty_days_and_can_be_cancelled(self):
+        item = dict(self.catalogue_items[0])
+        line = {"item_id": item["id"], "auto_renew": True, "renewal_price": 10}
+        balance = {"spendable_clean": 100, "spendable_dirty": 0}
+        purchase_time = datetime(2026, 9, 1, tzinfo=UTC)
+        clock = mock.Mock(wraps=datetime)
+        clock.now.return_value = purchase_time
+        with (
+            mock.patch.object(shop_bin, "_dt", clock),
+            mock.patch.object(renewals, "datetime", clock),
+            mock.patch.object(renewals, "_SHOP_DB", self.db),
+            mock.patch.object(renewals, "get_shop_enabled", return_value=True),
+            mock.patch.object(shop_bin, "resolve_uuid_for_user", return_value=("uuid", "Buyer")),
+            mock.patch.object(shop_bin, "get_user_cycle_position", return_value=1),
+            mock.patch.object(shop_bin, "build_user_tags", return_value={"knight"}),
+            mock.patch.object(shop_bin, "fetch_ep_balance", return_value=balance),
+            mock.patch.object(shop_bin, "get_item", return_value=item),
+            mock.patch.object(shop_bin, "_notify_creator_of_sale"),
+            mock.patch.object(admin, "get_user_limits", return_value=None),
+            mock.patch.object(admin, "is_shop_banned", return_value=False),
+            closing(sqlite3.connect(self.db)) as conn,
+        ):
+            with self.assertRaisesRegex(shop_bin.PurchaseError, "Auto-renew is unavailable"):
+                shop_bin.execute_cart_checkout("buyer", [], [line])
+            item["auto_renew_enabled"] = True
+            with self.assertRaisesRegex(shop_bin.PurchaseError, "price changed"):
+                shop_bin.execute_cart_checkout("buyer", [], [dict(line, renewal_price=9)])
+            order, = shop_bin.execute_cart_checkout("buyer", [], [line])
+            conn.execute("UPDATE bin_purchases SET status = 'fulfilled'")
+            conn.commit()
+            first_due = purchase_time + timedelta(days=30)
+            self.assertEqual(conn.execute("SELECT next_at FROM bin_renewals").fetchone()[0], first_due.isoformat())
+
+            clock.now.return_value = first_due - timedelta(seconds=1)
+            renewals.process_due_renewals(lambda _: ["role"])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM bin_purchases").fetchone()[0], 1)
+
+            clock.now.return_value = first_due
+            renewals.process_due_renewals(lambda _: ["role"])
+            renewals.process_due_renewals(lambda _: ["role"])
+            purchase_id, next_at = conn.execute("SELECT purchase_id, next_at FROM bin_renewals").fetchone()
+            self.assertNotEqual(purchase_id, order["purchase_id"])
+            self.assertEqual(next_at, (first_due + timedelta(days=30)).isoformat())
+            self.assertEqual(conn.execute("SELECT COUNT(*), SUM(ep_spent) FROM bin_purchases").fetchone(), (2, 20))
+
+            conn.execute("UPDATE bin_purchases SET status = 'fulfilled'")
+            conn.commit()
+            item["price"] = 12
+            clock.now.return_value = first_due + timedelta(days=30)
+            renewals.process_due_renewals(lambda _: ["role"])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM bin_purchases").fetchone()[0], 2)
+
+            renewals.cancel_renewal("other-user", item["id"])
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM bin_renewals").fetchone())
+            renewals.cancel_renewal("buyer", item["id"])
+            self.assertIsNone(conn.execute("SELECT 1 FROM bin_renewals").fetchone())
 
     def test_creator_bid_and_rank_restricted_bid_are_rejected(self):
         with (

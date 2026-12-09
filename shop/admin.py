@@ -1364,6 +1364,7 @@ def _build_item(fields: dict) -> dict:
         "price":                 _cap_int(fields.get("price"), 999_999),
         "stock":                 _cap_int(fields.get("stock"), 999_999),
         "cooldown":              (fields.get("cooldown") or "").strip() or None,
+        "auto_renew_enabled":    item_type == "bin" and _coerce_bool(fields.get("auto_renew_enabled"), False),
         "starting_bid":          _cap_int(fields.get("starting_bid"), 999_999),
         "min_increment":         _cap_int(fields.get("min_increment"), 999_999),
         "duration_hours":        _cap_int(fields.get("duration_hours"), 9_999),
@@ -1600,6 +1601,8 @@ def admin_write_item(item_id: str | None, fields: dict, is_new: bool,
             # Preserve creator_discord_id if not explicitly provided in fields
             if "creator_discord_id" not in fields and items[idx].get("creator_discord_id"):
                 fields["creator_discord_id"] = items[idx]["creator_discord_id"]
+            if "auto_renew_enabled" not in fields:
+                fields["auto_renew_enabled"] = old_item.get("auto_renew_enabled", False)
             fields["id"] = item_id
             _requested_active = _coerce_bool(fields.get("active"), True)
             item = _build_item(fields)

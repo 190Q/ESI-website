@@ -8,6 +8,7 @@ from config import _SHOP_DB, _CLIENT_CONFIG
 from shop.ep_balance import resolve_uuid_for_user, fetch_ep_balance, resolve_spend, InsufficientFunds
 from shop.items import get_items, get_item, parse_duration, reload as _reload_items, _is_item_creator
 from shop.leaderboard import get_user_cycle_position
+from shop import renewals
 
 
 _CYCLE_ANCHOR = _dt(2026, 4, 21, 16, 0, 0, tzinfo=_tz.utc)
@@ -132,11 +133,13 @@ def list_bin_items(user_roles: list, discord_id: str,
     }
 
     enriched = []
+    from shop.creator import item_seller_name
+    seller_names = {}
     for item in bin_items:
         cd = check_cooldown(mc_uuid, item) if mc_uuid else {
             "on_cooldown": False, "cooldown_ends_at": None,
         }
-        enriched.append({**item, **cd})
+        enriched.append({**item, **cd, "seller_name": item_seller_name(item, seller_names)})
 
     # Full item order (all types) so the frontend can interleave auctions
     item_order = [i["id"] for i in all_items if "id" in i]
@@ -220,7 +223,9 @@ def _notify_creator_of_sale(
 def execute_cart_checkout(
     discord_id: str,
     user_roles: list,
-    cart_items: list,  # [{item_id, quantity, acknowledged_clean, acknowledged_dirty}]
+    cart_items: list,
+    *,
+    renewal: sqlite3.Row | None = None,
 ) -> list:
     """Validate and atomically process a multi-item cart checkout.
 
@@ -232,44 +237,14 @@ def execute_cart_checkout(
 
     # resolve user
     mc_uuid, mc_username = resolve_uuid_for_user(discord_id)
-    if not mc_uuid:
+    if not mc_uuid or (renewal is not None and mc_uuid != renewal["uuid"]):
         raise PurchaseError("No linked Minecraft account", 400)
 
     if not cart_items:
         raise PurchaseError("Cart is empty", 400)
 
-    # Purchase limits check
     from shop.admin import get_user_limits as _get_limits
     _limits = _get_limits(mc_uuid)
-    if _limits:
-        _cycle_id = _get_cycle_id(now)
-        _cycle_start, _ = _get_cycle_bounds(_cycle_id)
-        _cycle_start_iso = _cycle_start.isoformat()
-        try:
-            _lconn = sqlite3.connect(_SHOP_DB, timeout=5)
-            _lrow = _lconn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(ep_spent), 0) FROM bin_purchases "
-                "WHERE uuid = ? AND status IN ('pending', 'fulfilled') AND purchased_at >= ?",
-                (mc_uuid, _cycle_start_iso),
-            ).fetchone()
-            _lconn.close()
-            _cycle_purchases = _lrow[0] if _lrow else 0
-            _cycle_ep_spent = _lrow[1] if _lrow else 0
-        except sqlite3.Error:
-            _cycle_purchases = 0
-            _cycle_ep_spent = 0
-        _max_p = _limits.get("max_purchases_per_cycle")
-        _cart_count = len(cart_items)
-        if _max_p is not None and (_cycle_purchases + _cart_count) > _max_p:
-            _remaining = max(0, _max_p - _cycle_purchases)
-            raise PurchaseError(
-                f"Purchase limit reached: {_cycle_purchases}/{_max_p} purchases this cycle "
-                f"({_remaining} remaining, cart has {_cart_count})", 403)
-        _max_ep = _limits.get("max_ep_per_cycle")
-        _cart_ep = sum(int(e.get("quantity", 1)) * int(e.get("price", 0) or 0) for e in cart_items)
-        if _max_ep is not None and (_cycle_ep_spent + _cart_ep) > _max_ep:
-            raise PurchaseError(
-                f"EP spend limit reached: {_cycle_ep_spent}/{_max_ep} EP this cycle", 403)
 
     # check for duplicate item_ids
     seen_ids: set = set()
@@ -326,6 +301,23 @@ def execute_cart_checkout(
         if isinstance(price, float) and price != int(price):
             raise PurchaseError(f"Item {item_id!r} has a non-integer price; contact an admin", 400)
         price = int(price)
+        opt_in = entry.get("auto_renew", False)
+        if not isinstance(opt_in, bool):
+            raise PurchaseError("auto_renew must be a boolean")
+        if (opt_in or renewal is not None) and item.get("auto_renew_enabled") is not True:
+            raise PurchaseError("Auto-renew is unavailable for this item", 409)
+        variant_name = ((variant.get("name") or variant.get("label") or "").strip()
+                        if variant is not None else "")
+        if opt_in and (type(entry.get("renewal_price")) is not int or entry["renewal_price"] != price * qty):
+            raise PurchaseError("The renewal price changed. Please review checkout again.", 409)
+        if renewal is not None and (
+            item_id != renewal["item_id"] or qty != renewal["quantity"]
+            or variant_index != renewal["variant_index"] or price * qty != renewal["price"]
+            or item.get("name", "") != renewal["item_name"]
+            or (item.get("creator_discord_id") or "") != renewal["creator_id"]
+            or variant_name != renewal["variant_name"]
+        ):
+            raise PurchaseError("The renewal terms changed", 409)
 
         # multi-quantity check (use variant max_quantity if present)
         eff_max_qty = effective.get("max_quantity") if variant else item.get("max_quantity")
@@ -383,6 +375,8 @@ def execute_cart_checkout(
             "ack_dirty": ack_dirty,
             "variant_index": variant_index,
             "variant": variant,
+            "variant_name": variant_name,
+            "auto_renew": opt_in,
         })
 
     if not os.path.isfile(_SHOP_DB):
@@ -395,7 +389,30 @@ def execute_cart_checkout(
         conn.execute("PRAGMA foreign_keys=ON")
         _ensure_quantity_column(conn)
         _ensure_variant_name_column(conn)
+        if renewal is not None or any(ln["auto_renew"] for ln in lines):
+            renewals.ensure_table(conn)
         conn.execute("BEGIN IMMEDIATE")
+
+        if renewal is not None and not conn.execute("""
+            SELECT 1 FROM bin_renewals r JOIN bin_purchases p ON p.purchase_id = r.purchase_id
+            WHERE r.discord_id = ? AND r.item_id = ? AND r.purchase_id = ? AND r.next_at = ?
+            AND r.next_at <= ? AND p.status = 'fulfilled'
+        """, (discord_id, renewal["item_id"], renewal["purchase_id"], renewal["next_at"], now_iso)).fetchone():
+            raise PurchaseError("This renewal is no longer due", 409)
+
+        if _limits:
+            cycle_start, _ = _get_cycle_bounds(_get_cycle_id(now))
+            count, spent = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(ep_spent), 0) FROM bin_purchases "
+                "WHERE uuid = ? AND status IN ('pending', 'fulfilled') AND purchased_at >= ?",
+                (mc_uuid, cycle_start.isoformat()),
+            ).fetchone()
+            max_purchases = _limits.get("max_purchases_per_cycle")
+            if max_purchases is not None and count + len(lines) > max_purchases:
+                raise PurchaseError(f"Purchase limit reached: {count}/{max_purchases} purchases this cycle", 403)
+            max_ep = _limits.get("max_ep_per_cycle")
+            if max_ep is not None and spent + sum(ln["line_total"] for ln in lines) > max_ep:
+                raise PurchaseError(f"EP spend limit reached: {spent}/{max_ep} EP this cycle", 403)
 
         # EP balance check (inside write lock to prevent TOCTOU double-spend)
         _bal = fetch_ep_balance(mc_uuid)
@@ -524,9 +541,6 @@ def execute_cart_checkout(
                 )
 
             # insert purchase row
-            v_name = ""
-            if variant is not None:
-                v_name = (variant.get("name") or variant.get("label") or "").strip()
             conn.execute(
                 "INSERT INTO bin_purchases "
                 "(purchase_id, item_id, uuid, username, ep_spent, clean_ep_spent, "
@@ -537,9 +551,26 @@ def execute_cart_checkout(
                     ln["line_total"], ln["line_clean"], ln["line_dirty"],
                     status, item.get("fulfillment_note"),
                     now_iso, None,
-                    qty, v_name,
+                    qty, ln["variant_name"],
                 ),
             )
+
+            if ln["auto_renew"]:
+                enrolled = conn.execute("""
+                    INSERT INTO bin_renewals (discord_id, uuid, item_id, item_name, creator_id,
+                        variant_index, variant_name, quantity, price, purchase_id, next_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (discord_id, item_id) DO NOTHING
+                """, (discord_id, mc_uuid, item_id, item.get("name", ""),
+                      item.get("creator_discord_id") or "", vi, ln["variant_name"], qty,
+                      ln["line_total"], purchase_id, (now + renewals.INTERVAL).isoformat()))
+                if not enrolled.rowcount:
+                    raise PurchaseError("This item already auto-renews. Manage it in My orders.", 409)
+            if renewal is not None:
+                conn.execute("""
+                    UPDATE bin_renewals SET purchase_id = ?, next_at = ?
+                    WHERE discord_id = ? AND item_id = ?
+                """, (purchase_id, renewals.next_date(renewal["next_at"], now), discord_id, item_id))
 
             # cooldown (only applicable when qty == 1 — enforced earlier by allow_multi_quantity)
             eff_cooldown = variant.get("cooldown") if variant and variant.get("cooldown") is not None else item.get("cooldown")
@@ -621,6 +652,9 @@ def execute_bin_purchase(
     item_id: str,
     acknowledged_clean: int = 0,
     acknowledged_dirty: int = 0,
+    *,
+    auto_renew: bool = False,
+    renewal_price: int | None = None,
 ) -> dict:
     """Validate and execute a bin purchase. Returns the purchase record.
 
@@ -630,6 +664,16 @@ def execute_bin_purchase(
     Raises ``PurchaseError`` on any validation failure.
     Raises ``InsufficientFunds`` if the user can't afford it.
     """
+    if not isinstance(auto_renew, bool):
+        raise PurchaseError("auto_renew must be a boolean")
+    if auto_renew:
+        return execute_cart_checkout(discord_id, user_roles, [{
+            "item_id": item_id,
+            "auto_renew": True,
+            "renewal_price": renewal_price,
+            "acknowledged_spend": {"clean_ep": acknowledged_clean, "dirty_ep": acknowledged_dirty},
+        }])[0]
+
     now = _dt.now(_tz.utc)
     now_iso = now.isoformat()
 

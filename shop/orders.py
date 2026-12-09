@@ -4,6 +4,7 @@ import sys
 
 from config import _SHOP_DB
 from shop.ep_balance import resolve_uuid_for_user
+from shop.renewals import ensure_table as _ensure_renewals_table
 
 
 def get_order_history(discord_id: str) -> dict:
@@ -20,16 +21,19 @@ def get_order_history(discord_id: str) -> dict:
         try:
             conn = sqlite3.connect(_SHOP_DB, timeout=5)
             conn.row_factory = sqlite3.Row
+            _ensure_renewals_table(conn)
 
             # Bin purchases
             rows = conn.execute(
                 "SELECT purchase_id, item_id, quantity, ep_spent, "
                 "       clean_ep_spent, dirty_ep_spent, status, "
                 "       fulfillment_note, chief_note, "
-                "       purchased_at, resolved_at "
+                "       purchased_at, resolved_at, "
+                "       (SELECT next_at FROM bin_renewals r WHERE r.purchase_id = bin_purchases.purchase_id "
+                "        AND r.discord_id = ?) AS renewal_next_at "
                 "FROM bin_purchases WHERE uuid = ? "
                 "ORDER BY purchased_at DESC",
-                (mc_uuid,),
+                (discord_id, mc_uuid),
             ).fetchall()
             purchases = [dict(r) for r in rows]
 

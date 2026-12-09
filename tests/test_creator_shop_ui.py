@@ -227,6 +227,27 @@ class CreatorShopBrowserTests(unittest.TestCase):
         self.assertEqual(self.cart, [], self.calls)
         self.assertEqual(self.errors, [])
 
+    def test_seller_precedes_price_and_renewal_requires_checkout_opt_in(self):
+        self.bin_items[1].update(description="Item details", seller_name="ShopCreator", auto_renew_enabled=True)
+        page = self.page
+        page.locator("#panel-shop").evaluate("el => el.classList.add('active')")
+        card = page.locator(".shop-card[data-item-id='normal-bin']")
+        contents = card.inner_text()
+        self.assertLess(contents.index("Item details"), contents.index("Sold by ShopCreator"))
+        self.assertLess(contents.index("Sold by ShopCreator"), contents.index("10 EP"))
+        page.wait_for_function("document.querySelector('#shopCartBadge').textContent === '1'")
+        page.locator("#shopCartBtn").click()
+        checkbox = page.get_by_role("checkbox", name="Auto-renew every 30 days for 10 EP")
+        self.assertTrue(checkbox.is_visible())
+        self.assertFalse(checkbox.is_checked())
+        checkbox.check()
+        with page.expect_request("**/api/shop/bin/cart/checkout") as request:
+            page.locator("#shopModalConfirm").click()
+        self.assertEqual(request.value.post_data_json["items"], [
+            {"item_id": "normal-bin", "quantity": 1, "auto_renew": True, "renewal_price": 10},
+        ])
+        self.assertEqual(self.errors, [])
+
     def test_shop_description_follows_selected_variant(self):
         self.bin_items[1].update(
             description="Default details",
