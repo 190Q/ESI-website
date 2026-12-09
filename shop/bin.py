@@ -226,6 +226,7 @@ def execute_cart_checkout(
     cart_items: list,
     *,
     renewal: sqlite3.Row | None = None,
+    renewal_preview: bool = False,
 ) -> list:
     """Validate and atomically process a multi-item cart checkout.
 
@@ -396,8 +397,9 @@ def execute_cart_checkout(
         if renewal is not None and not conn.execute("""
             SELECT 1 FROM bin_renewals r JOIN bin_purchases p ON p.purchase_id = r.purchase_id
             WHERE r.discord_id = ? AND r.item_id = ? AND r.purchase_id = ? AND r.next_at = ?
-            AND r.next_at <= ? AND p.status = 'fulfilled'
-        """, (discord_id, renewal["item_id"], renewal["purchase_id"], renewal["next_at"], now_iso)).fetchone():
+            AND (r.next_at > ?) = ? AND p.status = 'fulfilled'
+        """, (discord_id, renewal["item_id"], renewal["purchase_id"], renewal["next_at"],
+              now_iso, renewal_preview)).fetchone():
             raise PurchaseError("This renewal is no longer due", 409)
 
         if _limits:
@@ -491,6 +493,9 @@ def execute_cart_checkout(
                 else:
                     live_stocks[item_id] = None
 
+
+        if renewal_preview:
+            return []
 
         # Collect variant stock decrements to apply to JSON after DB commit
         _variant_json_updates = []  # [(item_id, variant_index, new_variant_stock)]

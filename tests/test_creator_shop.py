@@ -218,6 +218,7 @@ class CreatorShopTests(unittest.TestCase):
             mock.patch.object(shop_bin, "fetch_ep_balance", return_value=balance),
             mock.patch.object(shop_bin, "get_item", return_value=item),
             mock.patch.object(shop_bin, "_notify_creator_of_sale"),
+            mock.patch.object(auction, "_dm_card_in_background") as dm_card,
             mock.patch.object(admin, "get_user_limits", return_value=None),
             mock.patch.object(admin, "is_shop_banned", return_value=False),
             closing(sqlite3.connect(self.db)) as conn,
@@ -233,10 +234,21 @@ class CreatorShopTests(unittest.TestCase):
             first_due = purchase_time + timedelta(days=30)
             self.assertEqual(conn.execute("SELECT next_at FROM bin_renewals").fetchone()[0], first_due.isoformat())
 
-            clock.now.return_value = first_due - timedelta(seconds=1)
+            balance["spendable_clean"] = 6
+            clock.now.return_value = first_due - timedelta(hours=25)
+            renewals.process_due_renewals(lambda _: ["role"])
+            dm_card.assert_not_called()
+
+            clock.now.return_value = first_due - timedelta(hours=24)
+            renewals.process_due_renewals(lambda _: ["role"])
             renewals.process_due_renewals(lambda _: ["role"])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM bin_purchases").fetchone()[0], 1)
+            dm_card.assert_called_once()
+            self.assertEqual(dm_card.call_args.args, ("buyer", "renewal_low_ep", item["name"], 10))
+            self.assertIn(("TIME LEFT", "24h"), dm_card.call_args.kwargs["fields"])
+            self.assertIn(("SHORT BY", "4 EP"), dm_card.call_args.kwargs["fields"])
 
+            balance["spendable_clean"] = 100
             clock.now.return_value = first_due
             renewals.process_due_renewals(lambda _: ["role"])
             renewals.process_due_renewals(lambda _: ["role"])
@@ -247,9 +259,19 @@ class CreatorShopTests(unittest.TestCase):
 
             conn.execute("UPDATE bin_purchases SET status = 'fulfilled'")
             conn.commit()
-            item["price"] = 12
+            balance["spendable_clean"] = 6
             clock.now.return_value = first_due + timedelta(days=30)
             renewals.process_due_renewals(lambda _: ["role"])
+            renewals.process_due_renewals(lambda _: ["role"])
+            self.assertEqual(dm_card.call_count, 2)
+            self.assertEqual(dm_card.call_args.args[:2], ("buyer", "renewal_missed"))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM bin_purchases").fetchone()[0], 2)
+
+            balance["spendable_clean"] = 100
+            item["price"] = 12
+            clock.now.return_value = first_due + timedelta(days=60)
+            renewals.process_due_renewals(lambda _: ["role"])
+            self.assertEqual(dm_card.call_count, 2)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM bin_purchases").fetchone()[0], 2)
 
             renewals.cancel_renewal("other-user", item["id"])
