@@ -809,8 +809,6 @@ html.mobile-sidebar-open body {
   position: fixed;
   inset: 0;
   background: rgba(var(--black-rgb), 0.75);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
   z-index: 200;
   display: flex;
   align-items: center;
@@ -3088,8 +3086,6 @@ html.mobile-sidebar-open body {
     gap: 8px;
   }
   .modal-backdrop {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
     transition: opacity 0.12s linear;
   }
   .modal {

@@ -416,7 +416,6 @@
   inset: 0;
   z-index: 997;
   background: rgba(var(--black-rgb), 0.72);
-  backdrop-filter: blur(2px);
 }
 .owed-aspects-overlay.open {
   display: block;
