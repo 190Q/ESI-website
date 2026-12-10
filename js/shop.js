@@ -1773,6 +1773,7 @@
     } else { _mSelIdx = null; }
     var _mEff = _mIsMultiV && _mSelIdx != null ? _mVariants[_mSelIdx] : item;
 
+    if (_mIsMultiV) html += '<div class="detail-selected-variant">Selected variant: ' + esc(_mEff.name || _mEff.label) + '</div>';
     html += detailDescription(itemDescription(item, _mVariants[_mSelIdx]));
     html += sellerLine(item);
     html += '<div class="detail-meta-row">';

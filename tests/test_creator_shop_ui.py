@@ -247,24 +247,34 @@ class CreatorShopBrowserTests(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_shop_description_follows_selected_variant(self):
+        long_variant = "Deluxe <Edition> " + "x" * 150
         self.bin_items[1].update(
             description="Default details",
             variants=[
                 {"name": "Standard", "price": 10},
-                {"name": "Deluxe", "price": 20, "description": "Deluxe details\nSecond line"},
+                {"label": long_variant, "price": 20, "description": "Deluxe details\nSecond line"},
             ],
         )
         page = self.page
+        page.set_viewport_size({"width": 390, "height": 844})
         page.locator("#panel-shop").evaluate("(el) => el.classList.add('active')")
         card = page.locator(".shop-card[data-item-id='normal-bin']")
         self.assertEqual(card.locator(".shop-card-desc").inner_text(), "Default details")
         card.click()
         description = page.locator("#shopModal .detail-full-desc")
+        selected_variant = page.locator("#shopModal .shop-modal-title + .detail-selected-variant")
+        self.assertEqual(selected_variant.inner_text(), "Selected variant: Standard")
         self.assertEqual(description.inner_text(), "Default details")
         page.locator("#shopDetailVariant").select_option("1")
+        self.assertEqual(selected_variant.inner_text(), "Selected variant: " + long_variant)
+        self.assertTrue(selected_variant.evaluate("el => el.scrollWidth <= el.clientWidth"))
         self.assertEqual(description.inner_text(), "Deluxe details\nSecond line")
         page.locator("#shopDetailVariant").select_option("0")
+        self.assertEqual(selected_variant.inner_text(), "Selected variant: Standard")
         self.assertEqual(description.inner_text(), "Default details")
+        page.locator("#shopModal .modal-close").click()
+        page.locator(".shop-card[data-item-id='own-bin']").click()
+        self.assertEqual(page.locator("#shopModal .detail-selected-variant").count(), 0)
         self.assertEqual(self.errors, [])
 
     def test_variant_description_editors_send_updates_and_clears(self):

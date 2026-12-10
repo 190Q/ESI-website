@@ -1125,6 +1125,13 @@ input.cart-qty:focus {
   border-color: var(--border);
 }
 /* Variant selector (detail modal) */
+.detail-selected-variant {
+  font-size: 0.82rem;
+  color: var(--text-dim);
+  line-height: 1.5;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
 .detail-variant-select {
   margin-bottom: 14px;
   padding: 10px 14px;
