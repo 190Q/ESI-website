@@ -34,8 +34,9 @@ _GUILD_RAID_COLUMNS = {
     "guild_raids_nol": ("orphions_nexus", "Guild raids: NOL"),
     "guild_raids_tcc": ("canyon_colossus", "Guild raids: TCC"),
     "guild_raids_tna": ("nameless_anomaly", "Guild raids: TNA"),
+    "guild_raids_wtp": ("wartorn_palace", "Guild raids: WTP"),
 }
-_GUILD_RAID_TYPES = ("canyon_colossus", "orphions_nexus", "grootslangs", "nameless_anomaly")
+_GUILD_RAID_TYPES = ("canyon_colossus", "orphions_nexus", "grootslangs", "nameless_anomaly", "wartorn_palace")
 _METRIC_COLUMNS = {
     "wars": ("wars", "Wars"),
     "dungeons_total": ("dungeons_total", "Dungeons"),
@@ -308,21 +309,23 @@ def _read_guild_raid_snapshot(path: str, uuid: str, modified: int, size: int):
                     offset = int(offset_row[0] or 0)
                     if offset < 0:
                         return None
-            return values, offset
+            return values, offset, "wartorn_palace" in columns
     except (TypeError, ValueError):
         return None
 
 
 def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
     if not uuid or start is None:
-        return None, None, False
+        return None, None, False, None
     files = _snapshot_files()
     start_index = _snapshot_index(files, start)
     if start_index is None:
-        return None, None, False
+        return None, None, False, None
     col = _GUILD_RAID_COLUMNS[metric][0]
     value_index = 0 if col == "total_graids" else _GUILD_RAID_TYPES.index(col) + 1
     start_val = end_val = previous = previous_offset = previous_raw = previous_applied = None
+    tracking_since = None
+    late_baseline = False
     reliable = True
     for index in range(start_index, len(files)):
         path = files[index]
@@ -335,8 +338,18 @@ def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
             if index in (start_index, len(files) - 1):
                 reliable = False
             continue
-        values, offset = sample
+        values, offset, has_wtp_column = sample
         value = values[value_index]
+        if index == start_index and metric == "guild_raids_wtp":
+            if not has_wtp_column:
+                late_baseline = True
+            elif value is not None and stat.st_mtime > start.timestamp():
+                tracking_since = _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
+        if late_baseline and start_val is None:
+            if value is None:
+                continue
+            start_val = value
+            tracking_since = _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
         if value_index == 0:
             if value == 0 and all(item is None for item in values[1:]):
                 value = None
@@ -364,7 +377,7 @@ def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
             if previous is not None and value < previous:
                 reliable = False
             previous = value
-    return start_val, end_val, reliable and start_val is not None and end_val is not None
+    return start_val, end_val, reliable and start_val is not None and end_val is not None, tracking_since
 
 
 def _player_rank(uuid: str) -> str:
@@ -389,16 +402,17 @@ def _progress_for_quest(quest: dict, uuid: str) -> dict:
     metric = quest.get("metric_key") or ""
     target = int(quest.get("metric_target") or 0)
     start = _parse_iso(quest.get("starts_at"))
+    tracking_since = None
     if metric in _GUILD_RAID_COLUMNS:
         if start is None and quest.get("cadence") == "static":
             start = _parse_iso(quest.get("created_at"))
-        start_val, end_val, reliable = _guild_raid_progress_values(uuid, metric, start)
+        start_val, end_val, reliable, tracking_since = _guild_raid_progress_values(uuid, metric, start)
     else:
         start_val = _metric_at_or_before(uuid, metric, start)
         end_val = _metric_at_or_before(uuid, metric, None)
         reliable = start_val is not None and end_val is not None
     if not reliable:
-        return {
+        progress = {
             "available": False,
             "current": 0,
             "target": target,
@@ -407,17 +421,21 @@ def _progress_for_quest(quest: dict, uuid: str) -> dict:
             "start": start_val,
             "end": end_val,
         }
-    delta = max(0, end_val - start_val)
-    ratio = 0.0 if target <= 0 else min(1.0, delta / target)
-    return {
-        "available": True,
-        "current": delta,
-        "target": target,
-        "ratio": ratio,
-        "complete": target > 0 and delta >= target,
-        "start": start_val,
-        "end": end_val,
-    }
+    else:
+        delta = max(0, end_val - start_val)
+        ratio = 0.0 if target <= 0 else min(1.0, delta / target)
+        progress = {
+            "available": True,
+            "current": delta,
+            "target": target,
+            "ratio": ratio,
+            "complete": target > 0 and delta >= target,
+            "start": start_val,
+            "end": end_val,
+        }
+    if tracking_since:
+        progress["tracking_since"] = tracking_since
+    return progress
 
 
 def _claims_for_user(conn, discord_id: str, quest_id: str | None = None) -> list[dict]:

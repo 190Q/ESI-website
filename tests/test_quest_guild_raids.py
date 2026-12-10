@@ -29,7 +29,7 @@ class GuildRaidQuestTests(unittest.TestCase):
         service._read_guild_raid_snapshot.cache_clear()
         self.addCleanup(service._read_guild_raid_snapshot.cache_clear)
 
-    def snapshot(self, time, total, tcc, nol, notg, tna, *, offset=None, normal_raids=0):
+    def snapshot(self, time, total, tcc, nol, notg, tna, *, wtp=0, legacy=False, offset=None, normal_raids=0):
         stamp = datetime.fromisoformat(time).replace(tzinfo=UTC)
         folder = self.root / stamp.strftime("api_%d-%m-%Y")
         folder.mkdir(exist_ok=True)
@@ -43,6 +43,9 @@ class GuildRaidQuestTests(unittest.TestCase):
                 "INSERT INTO guild_raid_stats VALUES (?, ?, ?, ?, ?, ?, ?)",
                 ("Player", "PLAYER-A", total, tcc, nol, notg, tna),
             )
+            if not legacy:
+                conn.execute("ALTER TABLE guild_raid_stats ADD COLUMN wartorn_palace INTEGER")
+                conn.execute("UPDATE guild_raid_stats SET wartorn_palace = ?", (wtp,))
             conn.execute("CREATE TABLE player_stats (uuid TEXT, raids_total INTEGER)")
             conn.execute("INSERT INTO player_stats VALUES (?, ?)", ("PLAYER-A", normal_raids))
             if offset is not None:
@@ -59,14 +62,15 @@ class GuildRaidQuestTests(unittest.TestCase):
         }, "player-a")
 
     def test_metric_options_and_individual_progress(self):
-        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, normal_raids=500)
-        self.snapshot("2026-12-07T14:05:00", 27, 2, 5, 13, 7, normal_raids=501)
+        self.snapshot("2026-12-07T13:59:00", 24, 2, 3, 10, 5, wtp=4, normal_raids=500)
+        self.snapshot("2026-12-07T14:05:00", 33, 2, 5, 13, 7, wtp=6, normal_raids=501)
         expected = {
-            "guild_raids_total": 7,
+            "guild_raids_total": 9,
             "guild_raids_notg": 3,
             "guild_raids_nol": 2,
             "guild_raids_tcc": 0,
             "guild_raids_tna": 2,
+            "guild_raids_wtp": 2,
         }
         options = {option["key"]: option["label"] for option in service.get_metric_options()}
         self.assertEqual(set(expected) - set(options), set())
@@ -85,10 +89,10 @@ class GuildRaidQuestTests(unittest.TestCase):
         self.assertFalse(ordinary["complete"])
 
     def test_creation_editing_and_automatic_claim(self):
-        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5)
-        self.snapshot("2026-12-07T14:05:00", 23, 2, 3, 13, 5)
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, wtp=4)
+        self.snapshot("2026-12-07T14:05:00", 23, 2, 3, 10, 5, wtp=7)
         payload = {
-            "title": "NOTG quest", "cadence": "static", "metric_key": "guild_raids_notg",
+            "title": "WTP quest", "cadence": "static", "metric_key": "guild_raids_wtp",
             "metric_target": 4,
         }
         with patch.object(service, "_ISO", return_value=START.isoformat()), \
@@ -96,18 +100,47 @@ class GuildRaidQuestTests(unittest.TestCase):
              patch.object(service, "_grant_rewards", return_value={}), \
              patch.object(service, "_send_reward_notifications"):
             quest = service.admin_upsert_quest(payload, "Manager")["quest"]
-            self.assertEqual((quest["verification"], quest["metric_label"]), ("tracked", "Guild raids: NOTG"))
+            self.assertEqual((quest["verification"], quest["metric_label"]), ("tracked", "Guild raids: WTP"))
             service.admin_set_quest_active(quest["id"], "active", "Manager")
             board = service.get_player_board("123")["quests"][0]
             self.assertEqual((board["progress"]["current"], board["can_claim"]), (3, False))
             with self.assertRaises(service.QuestError):
                 service.submit_claim("123", quest["id"], "ep_le")
             edited = service.admin_upsert_quest(dict(payload, metric_target=3), "Manager", quest["id"])["quest"]
-            self.assertEqual((edited["metric_key"], edited["metric_target"]), ("guild_raids_notg", 3))
+            self.assertEqual((edited["metric_key"], edited["metric_target"]), ("guild_raids_wtp", 3))
             self.assertTrue(service.get_player_board("123")["quests"][0]["can_claim"])
             claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
-            self.assertEqual((claim["status"], claim["progress_start"], claim["progress_end"]), ("rewarded", 10, 13))
+            self.assertEqual((claim["status"], claim["progress_start"], claim["progress_end"]), ("rewarded", 4, 7))
             self.assertEqual(claim["progress_delta"], 3)
+
+    def test_wtp_legacy_baseline_starts_at_first_valid_new_snapshot(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, legacy=True)
+        self.snapshot("2026-12-07T14:05:00", 20, 2, 3, 10, 5, wtp=None)
+        self.assertFalse(self.progress("guild_raids_wtp")["available"])
+        self.snapshot("2026-12-07T14:10:00", 32, 2, 3, 10, 5, wtp=12, offset=10)
+        first = self.progress("guild_raids_wtp", target=2)
+        self.assertEqual((first["available"], first["current"], first["complete"]), (True, 0, False))
+        self.assertEqual(first["tracking_since"], "2026-12-07T14:10:00+00:00")
+        self.snapshot("2026-12-07T14:15:00", 34, 2, 3, 10, 5, wtp=14, offset=10)
+        progress = self.progress("guild_raids_wtp", target=2)
+        self.assertEqual((progress["available"], progress["current"], progress["complete"]), (True, 2, True))
+        self.assertEqual(progress["tracking_since"], first["tracking_since"])
+        self.snapshot("2026-12-07T14:20:00", 45, 2, 3, 10, 5, wtp=15, offset=20)
+        self.assertFalse(self.progress("guild_raids_wtp")["available"])
+
+    def test_wtp_unavailable_baseline_is_not_treated_as_legacy(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, wtp=None)
+        self.snapshot("2026-12-07T14:05:00", 30, 2, 3, 10, 5, wtp=10)
+        progress = self.progress("guild_raids_wtp")
+        self.assertFalse(progress["available"])
+        self.assertNotIn("tracking_since", progress)
+
+    def test_wtp_first_snapshot_after_start_shows_partial_history(self):
+        self.snapshot("2026-12-07T14:05:00", 30, 2, 3, 10, 5, wtp=10)
+        self.snapshot("2026-12-07T14:10:00", 32, 2, 3, 10, 5, wtp=12)
+        progress = self.progress("guild_raids_wtp", target=2)
+        self.assertEqual((progress["available"], progress["current"], progress["complete"]), (True, 2, True))
+        self.assertEqual(progress["tracking_since"], "2026-12-07T14:05:00+00:00")
 
     def test_recurring_quests_use_their_cycle_start(self):
         self.snapshot("2026-12-01T13:59:00", 10, 2, 3, 1, 4)
@@ -145,7 +178,7 @@ class GuildRaidQuestTests(unittest.TestCase):
 
     def test_missing_breakdowns_and_intermediate_resets_cannot_complete(self):
         self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5)
-        self.snapshot("2026-12-07T14:05:00", 0, None, None, None, None)
+        self.snapshot("2026-12-07T14:05:00", 0, None, None, None, None, wtp=None)
         self.assertFalse(self.progress("guild_raids_notg")["available"])
         self.assertFalse(self.progress("guild_raids_total")["available"])
         self.snapshot("2026-12-07T14:10:00", 21, 2, 3, 2, 5)

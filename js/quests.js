@@ -109,6 +109,8 @@
       '<strong>' + current + ' / ' + target + '</strong></div>' +
       '<div class="quest-progress-track"><span style="width:' + ratio.toFixed(1) + '%"></span></div>' +
       (!progress.available ? '<small>Tracking data is not available yet.</small>' : '') +
+      (progress.tracking_since ? '<small>Tracking began ' + esc(formatDate(progress.tracking_since)) +
+        '; earlier progress is unavailable.</small>' : '') +
     '</div>';
   }
 

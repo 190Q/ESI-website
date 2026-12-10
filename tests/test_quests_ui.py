@@ -107,6 +107,7 @@ class QuestBrowserTests(unittest.TestCase):
                 response = {"quests": [self.quest] + self.extra_quests, "metrics": [
                     {"key": "wars", "label": "Wars"},
                     {"key": "guild_raids_notg", "label": "Guild raids: NOTG"},
+                    {"key": "guild_raids_wtp", "label": "Guild raids: WTP"},
                 ]}
             elif path == "/api/admin/quests/queue":
                 response = {"pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "First quest",
@@ -158,14 +159,14 @@ class QuestBrowserTests(unittest.TestCase):
         page.locator("#qaTags").press("Enter")
         self.assertEqual(page.locator(".ie-tag-pill").count(), 1)
         page.locator("#qaMetric + .cs-trigger").click()
-        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Guild raids: NOTG").click()
+        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Guild raids: WTP").click()
         page.locator("#qa-metric_target").fill("3")
         page.locator("[name=once_only] + .settings-toggle-track").click()
         page.locator("#qaQuestForm [type=submit]").click()
         page.locator("#qaCreateBtn").wait_for()
         created = [data for method, path, data in self.calls if method == "POST" and path == "/api/admin/quests"][-1]
         self.assertEqual((created["tags"], created["metric_key"], created["metric_target"]),
-                         (["testing"], "guild_raids_notg", "3"))
+                         (["testing"], "guild_raids_wtp", "3"))
         self.assertTrue(created["once_only"])
         self.assertTrue({"id", "status", "verification", "ep_per_le", "image_url"}.isdisjoint(created))
 
@@ -379,7 +380,8 @@ class QuestBrowserTests(unittest.TestCase):
                                       can_claim=False, block_reason="Progress incomplete.",
                                       metric_label="Wars <img>", metric_target=5,
                                       progress={"available": True, "current": 2, "target": 5,
-                                                "ratio": 0.4, "complete": False}))
+                                                "ratio": 0.4, "complete": False,
+                                                "tracking_since": "2026-12-07T14:10:00+00:00"}))
         self.extra_quests.extend([
             dict(self.quest, id="third", title="Third quest", cadence="static", ends_at=None,
                  can_claim=False, block_reason="Existing claim is pending.",
@@ -471,6 +473,7 @@ class QuestBrowserTests(unittest.TestCase):
                      "monthly cycle resets", "other <category>", "Wars <img>"):
             self.assertIn(text, details.inner_text())
         self.assertEqual(details.locator("img, category").count(), 0)
+        self.assertIn("Tracking began 7 Dec 2026, 14:10 UTC; earlier progress is unavailable.", details.inner_text())
         self.assertEqual(page.locator("#questDetailsClaim").count(), 0)
         self.assertTrue(details.locator("canvas").is_hidden())
         details.locator("summary").click()
