@@ -704,8 +704,6 @@ def _coerce_item_types(item: dict) -> None:
     """
     if "description" in item:
         item["description"] = _sanitize_description(item["description"])
-    if "auto_renew_enabled" in item:
-        item["auto_renew_enabled"] = item.get("type") == "bin" and item["auto_renew_enabled"] is True
 
     for field in ("price", "stock", "max_quantity", "starting_bid",
                   "min_increment", "duration_hours", "anti_snipe_seconds",

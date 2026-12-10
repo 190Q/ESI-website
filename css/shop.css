@@ -755,14 +755,6 @@
   font-size: 0.8rem;
   margin-bottom: 8px;
 }
-.shop-renewal-option {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 0.8rem;
-  cursor: pointer;
-}
 
 /* Metadata row (price, stock, type badge) */
 .shop-card-meta {

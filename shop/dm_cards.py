@@ -122,20 +122,6 @@ _TYPES = {
         "action": "ENDING SOON", "action_bg": "#3a3010",
         "amount_color": "#c9a227",
     },
-    "renewal_low_ep": {
-        "badge": "LOW EP", "badge_color": "#c98a30",
-        "icon": "warning", "icon_color": "#c98a30",
-        "title": "Auto-renew Needs More EP",
-        "action": "TOP UP BEFORE RENEWAL", "action_bg": "#3a3010",
-        "amount_color": "#c9a227",
-    },
-    "renewal_missed": {
-        "badge": "SKIPPED", "badge_color": "#a04040",
-        "icon": "x", "icon_color": "#a04040",
-        "title": "Auto-renew Skipped",
-        "action": "INSUFFICIENT EP", "action_bg": "#4a1515",
-        "amount_color": "#c98a30",
-    },
     "snipe_extension": {
         "badge": "EXTENDED", "badge_color": "#c9a227",
         "icon": "clock", "icon_color": "#c9a227",

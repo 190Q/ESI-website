@@ -93,10 +93,6 @@
   function sellerLine(item) {
     return item.seller_name ? '<div class="shop-seller">Sold by ' + esc(item.seller_name) + '</div>' : '';
   }
-  function renewalCheckbox(price, attributes) {
-    return '<label class="shop-renewal-option"><input type="checkbox" ' + attributes +
-      '> Auto-renew every 30 days for ' + num(price) + ' EP</label>';
-  }
   function num(n) { return Number(n || 0).toLocaleString(); }
   function disabledMessage() {
     var msg = String(_shopDisabledMessage || '').trim();
@@ -2192,11 +2188,8 @@
         '<span class="cart-row-name">' + esc(item.name) +
           (_cVariant ? ' <span class="cart-variant-label">(' + esc(_cVariant.name || _cVariant.label) + ')</span>' : '') +
         '</span>' +
-        '<span class="cart-row-meta">' + num(_cPrice) + ' EP each ' + _cartEpBadge(_cEpItem) + '</span>';
-      if (!_cartReadOnly && item.auto_renew_enabled === true) {
-        html += renewalCheckbox(_cPrice * entry.quantity, 'data-renew-item="' + esc(item.id) + '"');
-      }
-      html += '</div>';
+        '<span class="cart-row-meta">' + num(_cPrice) + ' EP each ' + _cartEpBadge(_cEpItem) + '</span>' +
+      '</div>';
       // Col 2: stepper
       if (_cartReadOnly) {
         html += '<div class="cart-row-stepper cart-row-stepper--static">' + entry.quantity + '</div>';
@@ -2314,15 +2307,6 @@
     var confirmBtn = document.getElementById('shopModalConfirm');
     if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Processing\u2026'; }
     var items = _serializeCartItems();
-    var renewing = new Set(Array.from(modal.querySelectorAll('[data-renew-item]:checked'), function (box) {
-      return box.dataset.renewItem;
-    }));
-    items.forEach(function (line) {
-      if (!renewing.has(line.item_id)) return;
-      var entry = _cart[line.item_id];
-      line.auto_renew = true;
-      line.renewal_price = _variantPrice(entry.item, entry.variantIdx) * line.quantity;
-    });
     fetch('/api/shop/bin/cart/checkout', {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -2371,9 +2355,6 @@
         if (split.dirty > 0) parts.push(num(split.dirty) + ' dirty');
       }
       bd.innerHTML = parts[0] + ' ' + parts.slice(1).join(' + ');
-      if (item.auto_renew_enabled === true) {
-        bd.innerHTML += renewalCheckbox(item.price, 'id="shopBuyRenewal"');
-      }
       bd.style.display = '';
     } else { bd.style.display = 'none'; }
 
@@ -2381,21 +2362,19 @@
       (split.affordable ? '<button class="shop-modal-btn shop-modal-btn--confirm" id="shopModalConfirm">Confirm Purchase</button>' : '');
     if (split.affordable) {
       document.getElementById('shopModalConfirm').addEventListener('click', function () {
-        var renewal = document.getElementById('shopBuyRenewal');
-        executePurchase(item, split.clean, split.dirty, !!(renewal && renewal.checked));
+        executePurchase(item, split.clean, split.dirty);
       });
     }
     document.getElementById('shopModalBackdrop').classList.add('open');
   }
 
-  function executePurchase(item, cleanEp, dirtyEp, autoRenew) {
+  function executePurchase(item, cleanEp, dirtyEp) {
     var confirmBtn = document.getElementById('shopModalConfirm');
     if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Processing\u2026'; }
     fetch('/api/shop/bin/purchase', {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ item_id: item.id, acknowledged_spend: { clean_ep: cleanEp, dirty_ep: dirtyEp },
-        auto_renew: autoRenew, renewal_price: autoRenew ? item.price : null }),
+      body: JSON.stringify({ item_id: item.id, acknowledged_spend: { clean_ep: cleanEp, dirty_ep: dirtyEp } }),
     })
     .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
     .then(function (res) {
@@ -2658,7 +2637,6 @@
         cleanEp: p.clean_ep_spent || 0,
         dirtyEp: p.dirty_ep_spent || 0,
         purchaseId: p.purchase_id,
-        renewalNextAt: p.renewal_next_at,
       });
     });
     bids.forEach(function (b) {
@@ -2739,10 +2717,6 @@
         }
         html += '</span>';
         html += '<span class="order-outcome-cell">' + _outcomeHtml(e);
-        if (e.renewalNextAt) {
-          html += '<span class="order-item-date">Next auto-renew attempt ' + esc(fmtDate(e.renewalNextAt)) + '</span>';
-          html += '<button class="order-refund-btn" data-cancel-renewal="' + esc(e.name) + '">Cancel auto-renew</button>';
-        }
         if (!_shopMaintenanceViewOnly && e.kind === 'purchase' && e.outcome === 'fulfilled' && e.purchaseId) {
           var hasPendingRefund = feed.some(function (f) { return f.kind === 'purchase' && f.outcome === 'refund_pending'; });
           if (!hasPendingRefund) {
@@ -2767,27 +2741,11 @@
     });
 
     // Bind refund request buttons
-    modal.querySelectorAll('[data-refund-id]').forEach(function (btn) {
+    modal.querySelectorAll('.order-refund-btn').forEach(function (btn) {
       btn.addEventListener('click', function (e) {
         e.stopPropagation();
         var pid = btn.dataset.refundId;
         _openRefundRequestModal(pid, modal);
-      });
-    });
-    modal.querySelectorAll('[data-cancel-renewal]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        btn.disabled = true;
-        fetch('/api/shop/orders/renewal/cancel', {
-          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ item_id: btn.dataset.cancelRenewal }),
-        }).then(function (res) {
-          if (!res.ok) throw new Error('Cancellation failed');
-          showToast(_svg.check + ' Auto-renew canceled.', 'success');
-          openOrdersModal();
-        }).catch(function () {
-          btn.disabled = false;
-          showToast(_svg.warn + ' Could not cancel auto-renew. Please try again.', 'warn');
-        });
       });
     });
   }

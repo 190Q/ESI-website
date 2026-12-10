@@ -2474,10 +2474,6 @@
     h += '<div class="ie-hint">PNG/JPG/GIF/WebP \u00b7 max 2 MB</div>';
     h += '</div>';
 
-    h += '<div class="ie-field ie-field--full" data-ie-bin><label class="ie-label"><input id="ieAutoRenew" type="checkbox"' +
-      (it.auto_renew_enabled === true ? ' checked' : '') + '> Enable auto-renew</label>' +
-      '<div class="ie-hint">Buyers can opt in to repeat this purchase every 30 days.</div></div>';
-
     // Pricing & Stock
     if (!_ieVariants.length) {
     h += '<div class="ie-section" data-ie-pricing><div class="ie-section-title">Pricing &amp; Stock</div>';
@@ -2743,7 +2739,6 @@
     return {
       id:                    gv('ieId'),
       type:                  gv('ieType'),
-      auto_renew_enabled:    gv('ieType') === 'bin' && modal.querySelector('#ieAutoRenew').checked,
       name:                  gs('ieName', 45),
       description:           gs('ieDesc', 500),
       image:                 _ieImages.length ? _ieImages[0].url : '',
@@ -2804,7 +2799,6 @@
       var s = {
         name: _gv('ieName'), id: _gv('ieId'), type: _gv('ieType'), active: _gv('ieActive'),
         desc: _gv('ieDesc'), topN: _gv('ieTopN'), creator: _gv('ieCreator'),
-        autoRenew: modal.querySelector('#ieAutoRenew').checked,
         creatorName: _creatorOpt ? _creatorOpt.textContent : '',
         price: _gv('iePrice'), stock: _gv('ieStock'), maxQty: _gv('ieMaxQty'),
         startBid: _gv('ieStartBid'), minInc: _gv('ieMinInc'),
@@ -2823,7 +2817,6 @@
       _sv('ieName', s.name); _sv('ieId', s.id); _sv('ieType', s.type); _sv('ieActive', s.active);
       if (s.type != null) modal.dataset.iePrevType = s.type;
       _sv('ieDesc', s.desc); _sv('ieTopN', s.topN);
-      modal.querySelector('#ieAutoRenew').checked = s.autoRenew;
       _sv('iePrice', s.price); _sv('ieStock', s.stock); _sv('ieMaxQty', s.maxQty);
       _sv('ieStartBid', s.startBid); _sv('ieMinInc', s.minInc);
       _sv('ieDurType', s.durType); _sv('ieDurHrs', s.durHrs);
@@ -4249,7 +4242,7 @@
   }
 
   var _DIFF_LABELS = {
-    name: 'Name', type: 'Type', description: 'Desc', price: 'Price', auto_renew_enabled: 'Auto-renew',
+    name: 'Name', type: 'Type', description: 'Desc', price: 'Price',
     stock: 'Stock', active: 'Active', category: 'Category', cooldown: 'Cooldown',
     starting_bid: 'Start Bid', min_increment: 'Min Inc', duration_hours: 'Duration',
     duration_type: 'Dur Type', anti_snipe_seconds: 'Anti-Snipe', winner_count: 'Winners',
@@ -6396,7 +6389,7 @@
   }
 
   var _CR_FIELD_LABELS = {
-    name: 'Name', type: 'Type', description: 'Description', price: 'Price', auto_renew_enabled: 'Auto-renew',
+    name: 'Name', type: 'Type', description: 'Description', price: 'Price',
     stock: 'Stock', category: 'Category', active: 'Active',
     max_quantity: 'Max Quantity', accepts_dirty_ep: 'Accepts Dirty EP',
     spend_order: 'Spend Order', visible_to_ranks: 'Visible to Ranks',

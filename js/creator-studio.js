@@ -703,8 +703,6 @@
 
     /* Description */
     h += '<div class="ie-field ie-field--full"><label class="ie-label" for="csF_desc">Description</label><textarea id="csF_desc" class="ie-input ie-textarea" maxlength="500">'+esc(it.description||'')+'</textarea></div>';
-    h += '<div class="ie-field ie-field--full" id="csRenewalField"><label class="ie-label"><input id="csF_autoRenew" type="checkbox"'+(it.auto_renew_enabled===true?' checked':'')+'> Enable auto-renew</label>' +
-         '<div class="ie-hint">Buyers can opt in to repeat this purchase every 30 days.</div></div>';
 
     /* Images: multi-upload */
     h += '<div class="ie-field ie-field--full" style="margin-bottom:18px"><label class="ie-label">Images <span class="ie-hint-inline">max 3</span></label>';
@@ -803,7 +801,6 @@
   function _csSnapGeneral(m) {
     function g(id) { var e = m.querySelector('#'+id); return e ? e.value : null; }
     var s = {name:g('csF_name'),type:g('csF_type'),active:g('csF_active'),desc:g('csF_desc'),topN:g('csF_topN'),
-            autoRenew:m.querySelector('#csF_autoRenew').checked,
             price:g('csF_price'),stock:g('csF_stock'),mq:g('csF_mq'),de:g('csF_de'),so:g('csF_so'),ct:g('csF_ct'),cn:g('csF_cn'),
             images:_csImages.slice(), ranks:{}};
     m.querySelectorAll('.ie-rank-chip').forEach(function(c){ s.ranks[c.dataset.rank]=c.dataset.state; });
@@ -813,7 +810,6 @@
     function sv(id,v) { var e = m.querySelector('#'+id); if (e && v!=null) e.value = v; }
     sv('csF_name',s.name); sv('csF_type',s.type); sv('csF_active',s.active);
     sv('csF_desc',s.desc); sv('csF_topN',s.topN);
-    m.querySelector('#csF_autoRenew').checked = s.autoRenew;
     sv('csF_price',s.price); sv('csF_stock',s.stock); sv('csF_mq',s.mq);
     sv('csF_de',s.de); sv('csF_so',s.so); sv('csF_ct',s.ct); sv('csF_cn',s.cn);
     // Rank chips
@@ -876,8 +872,6 @@
     var typeEl = modal.querySelector('#csF_type');
     if (typeEl) {
       var prevType = typeEl.value;
-      var renewalField = modal.querySelector('#csRenewalField');
-      renewalField.style.display = prevType === 'bin' ? '' : 'none';
       typeEl.addEventListener('change', function(){
         var t = typeEl.value;
         if (t==='auction' && _csVariants.length) {
@@ -894,7 +888,6 @@
           _csRerender(modal, existingItem, isEdit, snap2); return;
         }
         prevType=t;
-        renewalField.style.display = t === 'bin' ? '' : 'none';
       });
     }
 
@@ -1141,7 +1134,6 @@
       function gv(id){var e=modal.querySelector('#'+id);return e?e.value.trim():'';}
       var name=gv('csF_name'); if(name) changes.name=name;
       changes.type=gv('csF_type');
-      changes.auto_renew_enabled=changes.type==='bin' && modal.querySelector('#csF_autoRenew').checked;
       if (!isEdit) changes.active=gv('csF_active')==='true';
       changes.category=_csCatTags.length?(_csCatTags.length===1?_csCatTags[0]:_csCatTags):'misc';
       var desc=gv('csF_desc'); if(desc) changes.description=desc;
@@ -1221,7 +1213,6 @@
         /* Strip unchanged */
         if (_eq(changes.name, _o.name)) delete changes.name;
         if (_eq(changes.type, _o.type || 'bin')) delete changes.type;
-        if (changes.auto_renew_enabled === (_o.auto_renew_enabled === true)) delete changes.auto_renew_enabled;
         var _oCat = Array.isArray(_o.category) ? _o.category.slice().sort() : (_o.category ? [_o.category] : []);
         var _nCat = Array.isArray(changes.category) ? changes.category.slice().sort() : (changes.category ? [changes.category] : []);
         if (JSON.stringify(_nCat) === JSON.stringify(_oCat)) delete changes.category;

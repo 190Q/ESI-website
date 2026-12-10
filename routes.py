@@ -1681,7 +1681,6 @@ from shop.cart import get_cart, save_cart
 from shop.auction import list_auctions, place_bid, start_auction_close_worker, _dm_in_background
 from shop.donate import submit_donation, get_donation_history
 from shop.orders import get_order_history
-from shop.renewals import cancel_renewal, start_renewal_worker
 from shop.death_tax import (
     list_cemetery as _list_cemetery,
     list_pending as _list_death_tax_pending,
@@ -2292,8 +2291,6 @@ def shop_bin_cart_checkout():
             "quantity": qty,
             "variant_index": vi,
             "acknowledged_spend": ack,
-            "auto_renew": entry.get("auto_renew", False),
-            "renewal_price": entry.get("renewal_price"),
         })
     try:
         results = execute_cart_checkout(
@@ -2337,8 +2334,6 @@ def shop_bin_purchase():
             item_id=item_id,
             acknowledged_clean=ack_clean,
             acknowledged_dirty=ack_dirty,
-            auto_renew=body.get("auto_renew", False),
-            renewal_price=body.get("renewal_price"),
         )
         _track_server("shop", {"action": "checkout_done", "item": item_id},
                       user_id=user.get("id", ""))
@@ -2592,20 +2587,6 @@ def shop_orders():
             "donations": [],
         }, user=user, maintenance_settings=maintenance_settings)), 200
     return jsonify(get_order_history(discord_id=user.get("id", "")))
-
-
-@app.route("/api/shop/orders/renewal/cancel", methods=["POST"])
-@rate_limit(30)
-def shop_cancel_renewal():
-    user, err = _require_login()
-    if err:
-        return err
-    body = request.get_json(silent=True)
-    item_id = body.get("item_id") if isinstance(body, dict) else None
-    if not isinstance(item_id, str) or not item_id.strip():
-        return jsonify({"error": "item_id is required"}), 400
-    cancel_renewal(user.get("id", ""), item_id.strip())
-    return jsonify({"ok": True})
 
 
 @app.route("/api/shop/orders/refund", methods=["POST"])
@@ -11421,8 +11402,6 @@ _publish_route_registry()
 
 if __name__ == "__main__":
     _auction_worker_on = start_auction_close_worker()
-    if _auction_worker_on:
-        start_renewal_worker(_fetch_discord_member_roles)
     print()
     print("  ESI Routes Service")
     print("  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
