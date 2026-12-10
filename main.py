@@ -113,6 +113,7 @@ def _load_wynnpiece_blocked_default_links():
 _WYNNPIECE_BLOCKED_DEFAULT_LINKS = _load_wynnpiece_blocked_default_links()
 
 _proxy_session = requests.Session()
+_proxy_session.trust_env = False
 # Share the connection pool while keeping cookies scoped to each browser request.
 _proxy_session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
 _proxy_adapter = requests.adapters.HTTPAdapter(
@@ -221,6 +222,8 @@ def _serve_custom_link(path: str):
         "external": target.startswith(("http://", "https://")),
     })
     if target.startswith("/api/") or target.startswith("/auth/"):
+        if target.startswith("/api/internal/application-polls"):
+            abort(403)
         key_guard = _shop_key_gateway_guard(target)
         if key_guard is not None:
             return key_guard
@@ -439,7 +442,7 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 _ALLOWED_STATIC_PREFIXES = ("/css/", "/js/", "/images/", "/assets/", "/public/", "/wynnpiece/")
 _ALLOWED_STATIC_FILES    = ("/index.html", "/favicon.ico", "/wynnpiece", "/wynnpiece/manage")
-_SPA_PANELS              = ("player", "guild", "bot", "inactivity", "promotions", "events", "quests", "shop", "shop-admin", "events-manage")
+_SPA_PANELS              = ("player", "guild", "bot", "inactivity", "promotions", "events", "quests", "shop", "shop-admin", "events-manage", "applications")
 
 # WordPress-probe detection: any hit on one of these paths is almost
 # certainly an automated scanner looking for a WP install to exploit.
@@ -732,6 +735,17 @@ def _gate_requests():
             abort(403)
     # API and auth go through the proxy routes below
     if path.startswith(("/api/", "/auth/")):
+        if path.startswith("/api/internal/application-polls"):
+            original = request.environ.get("werkzeug.proxy_fix.orig", {})
+            peer = original.get("REMOTE_ADDR") or request.remote_addr or ""
+            try:
+                local_peer = ipaddress.ip_address(peer).is_loopback
+            except ValueError:
+                local_peer = False
+            if not local_peer or any(request.headers.get(h) for h in (
+                "X-Forwarded-For", "Forwarded", "CF-Connecting-IP",
+            )):
+                abort(403)
         key_guard = _shop_key_gateway_guard()
         if key_guard is not None:
             return key_guard
@@ -1024,6 +1038,8 @@ _SPA_ROUTE_DEFS = (
     ("/bot",                  "spa_bot"),
     ("/inactivity",           "spa_inactivity"),
     ("/promotions",           "spa_promotions"),
+    ("/applications",         "spa_applications"),
+    ("/applications/",        "spa_applications_root"),
     ("/guild/health",         "spa_guild_health"),
     ("/events",               "spa_events"),
     ("/events/",              "spa_events_root",   {"_path": ""}),

@@ -63,6 +63,12 @@ export default function Sidebar() {
         <div className="nav-section" id="manageSection" style={{ display: 'none' }}>
           <span className="nav-section-label">Management</span>
           <ul>
+            <li id="applicationsNavItem" style={{ display: 'none' }}>
+              <a href="#" className="nav-item" data-panel="applications">
+                <span className="nav-icon"><TicketIcon /></span>
+                <span className="nav-label">Applications</span>
+              </a>
+            </li>
             <li>
               <a href="#" className="nav-item" data-panel="inactivity">
                 <span className="nav-icon"><ClockIcon /></span>

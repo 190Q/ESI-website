@@ -1,0 +1,182 @@
+.applications-page {
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+  display: grid;
+  gap: 30px;
+}
+.applications-header,
+.applications-card-heading,
+.applications-card-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.applications-header p,
+.applications-card p {
+  color: var(--text-dim);
+  line-height: 1.55;
+}
+.applications-header p { margin-top: 6px; }
+.applications-page section > h2,
+.applications-form h2 {
+  margin-bottom: 14px;
+  color: var(--gold-light);
+  font-family: var(--font-heading);
+  font-size: 1rem;
+}
+.applications-group-title {
+  margin: 18px 0 10px;
+  color: var(--text-main);
+  font-family: var(--font-heading);
+  font-size: 0.85rem;
+}
+.applications-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 14px;
+}
+.applications-card,
+.applications-form,
+.applications-empty,
+.applications-error {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.applications-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 20px;
+  overflow-wrap: anywhere;
+}
+.applications-pending-card { border-color: var(--gold-dim); }
+.applications-card h3 {
+  color: var(--text-main);
+  font-family: var(--font-heading);
+  font-size: 0.95rem;
+}
+.applications-card p,
+.applications-requirements,
+.applications-meta,
+.applications-card-action,
+.applications-answers { font-size: 0.83rem; }
+.applications-badge {
+  flex-shrink: 0;
+  padding: 4px 9px;
+  border: 1px solid var(--gold-dim);
+  border-radius: 999px;
+  color: var(--gold-light);
+  font-size: 0.7rem;
+}
+.applications-requirements {
+  display: grid;
+  gap: 5px;
+  padding-left: 18px;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+.applications-manual {
+  color: var(--text-faint) !important;
+  font-size: 0.76rem !important;
+}
+.applications-card-action {
+  margin-top: auto;
+  color: var(--text-dim);
+}
+.applications-button {
+  flex-shrink: 0;
+  padding: 9px 14px;
+  border: 1px solid var(--gold-dim);
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, var(--gold-dim), var(--gold-light));
+  color: var(--green-deep);
+  font-family: var(--font-heading);
+  font-weight: 700;
+  cursor: pointer;
+}
+.applications-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.rank-tree-apply-btn:disabled,
+.echelon-apply-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.applications-refresh {
+  background: var(--surface-2);
+  color: var(--text-main);
+}
+.applications-empty,
+.applications-error {
+  grid-column: 1 / -1;
+  padding: 18px;
+  color: var(--text-dim);
+}
+.applications-error,
+.applications-attention {
+  color: var(--gold-light) !important;
+}
+.applications-contact,
+.applications-back {
+  border: 0;
+  background: none;
+  color: var(--gold-light);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.applications-answers {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.applications-answers summary {
+  color: var(--gold-light);
+  cursor: pointer;
+}
+.applications-answers div { margin-top: 12px; }
+.applications-answers p { margin-top: 5px; white-space: pre-wrap; }
+.applications-form {
+  display: grid;
+  gap: 14px;
+  padding: 24px;
+}
+.applications-form h2 { margin: 0; }
+.applications-back { justify-self: start; }
+.applications-field {
+  display: grid;
+  gap: 8px;
+  margin: 20px 0;
+}
+.applications-field label {
+  color: var(--text-main);
+  line-height: 1.5;
+}
+.applications-field textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-mid);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text-main);
+  font: inherit;
+  resize: vertical;
+}
+.applications-field textarea:focus { outline: 2px solid var(--gold-dim); }
+.applications-form-message {
+  margin-bottom: 12px;
+  color: var(--gold-light);
+}
+.applications-form-message:empty { display: none; }
+@media (max-width: 600px) {
+  .applications-page { gap: 22px; }
+  .applications-header { align-items: flex-start; flex-direction: column; }
+  .applications-card, .applications-form { padding: 16px; }
+  .applications-card-action { align-items: flex-start; flex-direction: column; }
+  .applications-card-action .applications-button { width: 100%; }
+}

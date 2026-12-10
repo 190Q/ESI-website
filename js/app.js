@@ -5,6 +5,16 @@
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
   }
 
+  function clearApplicationModal() {
+    _closeApplyForm();
+    _creatorStatusData = null;
+    var submit = document.getElementById('accountApplySubmit');
+    delete submit.dataset.submitting;
+    submit.disabled = false;
+    document.getElementById('accountApplyQuestions').innerHTML = '';
+    document.getElementById('accountShopContent').innerHTML = '';
+  }
+
   /* shared state */
   const state = window.state = {
     loggedIn: false,
@@ -474,6 +484,7 @@
       const panel = document.getElementById('panel-' + target);
       if (panel) panel.classList.add('active');
       if (window.updateHash) window.updateHash();
+      else if (target === 'applications') history.pushState(null, '', '/applications');
       else if (target === 'quests') history.pushState(null, '', '/quests');
       else if (target === 'quests-admin') history.pushState(null, '', '/quests/manage');
       try {
@@ -491,6 +502,7 @@
 
   function openAccountModal()  {
     window.Popup.open(accountModalBackdrop);
+    window.dispatchEvent(new Event('esi-applications-changed'));
     trackUi('account_modal_opened');
   }
   function closeAccountModal() { window.Popup.close(accountModalBackdrop); }
@@ -583,8 +595,10 @@
         localStorage.removeItem('esi_user');
         state.loggedIn = false;
         state.user = null;
+        clearApplicationModal();
         updateLoginButton();
         applyPermissions();
+        window.dispatchEvent(new Event('esi-applications-changed'));
         showToast('You have left the portal.', 'info');
       });
   }
@@ -655,7 +669,10 @@ var _QUEST_MANAGE_ACCESS = [];
 var _configLoaded      = false;
 
 var _configPromise = fetch('/api/config')
-  .then(function (r) { return r.json(); })
+  .then(function (r) {
+    if (!r.ok) throw new Error('Could not load configuration');
+    return r.json();
+  })
   .then(function (cfg) {
     ESI_STAFF_ROLES      = cfg.staffRoles                                      || [];
     ESI_RANK_ROLES       = cfg.rankRoles                                       || [];
@@ -748,15 +765,19 @@ function _fetchShopStats() {
   _shopStatsFetched = true;
   var container = document.getElementById('accountShopContent');
   if (!container) return;
+  var userId = state.user && state.user.id;
   container.innerHTML = '<div style="padding:24px 0;text-align:center;color:var(--text-faint)">Loading\u2026</div>';
   fetch('/api/me/shop-stats', { credentials: 'same-origin' })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (data) {
+      if (!state.loggedIn || !state.user || state.user.id !== userId) return;
       _shopStatsData = data;
       _renderShopStats(data);
     })
     .catch(function () {
-      if (container) container.innerHTML = '<div style="padding:24px 0;text-align:center;color:var(--text-faint)">Failed to load shop stats.</div>';
+      if (state.loggedIn && state.user && state.user.id === userId) {
+        container.innerHTML = '<div style="padding:24px 0;text-align:center;color:var(--text-faint)">Failed to load shop stats.</div>';
+      }
     });
 }
 
@@ -828,14 +849,30 @@ function _renderShopStats(data) {
 
 /* Creator Section inside Shop tab */
 var _creatorStatusData = null;
+var _creatorQuestions = [
+  { text: 'Why do you want to be a Creator?', maxLength: 500 },
+  { text: 'What kind of items do you plan to list?', maxLength: 300 },
+];
 
 function _fetchCreatorStatus() {
   var section = document.getElementById('accountShopCreatorSection');
   if (!section) return;
   section.innerHTML = '<div class="creator-loading">Loading\u2026</div>';
+  if (window.ESIApplications) {
+    var sharedStatus = window.ESIApplications.creatorStatus();
+    if (sharedStatus) {
+      _creatorStatusData = sharedStatus;
+      _renderCreatorSection(sharedStatus);
+    } else {
+      window.dispatchEvent(new Event('esi-applications-changed'));
+    }
+    return;
+  }
+  var userId = state.user && state.user.id;
   fetch('/api/shop/creator-apply/status', { credentials: 'same-origin' })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (data) {
+      if (!state.loggedIn || !state.user || state.user.id !== userId) return;
       _creatorStatusData = data;
       _renderCreatorSection(data);
     })
@@ -956,17 +993,21 @@ function _renderCreatorEligible(section) {
 }
 
 function _showCreatorApplyForm(section) {
+  if (window.ESIApplications && window.ESIApplications.creatorBlocked()) {
+    window.dispatchEvent(new Event('esi-applications-changed'));
+    return;
+  }
   section.innerHTML =
     '<div class="creator-card creator-card--form">' +
       '<div class="creator-card-title">Creator Application</div>' +
       '<div class="creator-form-field">' +
-        '<label class="creator-form-label" for="creatorQ1">Why do you want to be a Creator?</label>' +
-        '<textarea class="creator-form-input" id="creatorQ1" rows="3" maxlength="500" placeholder="Your answer\u2026"></textarea>' +
+        '<label class="creator-form-label" for="creatorQ1">' + _creatorQuestions[0].text + '</label>' +
+        '<textarea class="creator-form-input" id="creatorQ1" rows="3" maxlength="' + _creatorQuestions[0].maxLength + '" placeholder="Your answer\u2026"></textarea>' +
         '<div class="creator-form-counter"><span id="creatorQ1Count">0</span>/500</div>' +
       '</div>' +
       '<div class="creator-form-field">' +
-        '<label class="creator-form-label" for="creatorQ2">What kind of items do you plan to list?</label>' +
-        '<textarea class="creator-form-input" id="creatorQ2" rows="2" maxlength="300" placeholder="Your answer\u2026"></textarea>' +
+        '<label class="creator-form-label" for="creatorQ2">' + _creatorQuestions[1].text + '</label>' +
+        '<textarea class="creator-form-input" id="creatorQ2" rows="2" maxlength="' + _creatorQuestions[1].maxLength + '" placeholder="Your answer\u2026"></textarea>' +
         '<div class="creator-form-counter"><span id="creatorQ2Count">0</span>/300</div>' +
       '</div>' +
       '<div class="creator-form-actions">' +
@@ -996,7 +1037,9 @@ function _showCreatorApplyForm(section) {
     if (!a1) { _creatorFormMsg('Please answer the first question.', 'warn'); return; }
     if (!a2) { _creatorFormMsg('Please answer the second question.', 'warn'); return; }
     var submitBtn = document.getElementById('creatorFormSubmit');
+    var submittedUserId = state.user && state.user.id;
     submitBtn.disabled = true;
+    submitBtn.dataset.submitting = 'true';
     submitBtn.textContent = 'Submitting\u2026';
     _creatorFormMsg('', '');
 
@@ -1008,6 +1051,7 @@ function _showCreatorApplyForm(section) {
     })
     .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
     .then(function (result) {
+      if (!state.loggedIn || !state.user || state.user.id !== submittedUserId) return;
       if (result.ok && result.data.ok) {
         // re-render as pending without full reload
         _creatorStatusData = {
@@ -1019,14 +1063,19 @@ function _showCreatorApplyForm(section) {
           },
         };
         _renderCreatorSection(_creatorStatusData);
+        window.dispatchEvent(new Event('esi-applications-changed'));
         if (window.showToast) showToast('\u2713 Application submitted!', 'success');
       } else {
+        delete submitBtn.dataset.submitting;
+        window.dispatchEvent(new Event('esi-applications-changed'));
         _creatorFormMsg(result.data.error || 'Failed to submit.', 'warn');
-        submitBtn.disabled = false;
+        submitBtn.disabled = window.ESIApplications ? window.ESIApplications.creatorBlocked() : false;
         submitBtn.textContent = 'Submit Application';
       }
     })
     .catch(function () {
+      if (!state.loggedIn || !state.user || state.user.id !== submittedUserId) return;
+      delete submitBtn.dataset.submitting;
       _creatorFormMsg('Network error. Please try again.', 'warn');
       submitBtn.disabled = false;
       submitBtn.textContent = 'Submit Application';
@@ -1212,7 +1261,9 @@ function _renderRankTree(userRoles) {
         if (_userCanApplyForForm(userRoles, promoForm)) {
           var applyBtn = document.createElement('button');
           applyBtn.className = 'rank-tree-apply-btn';
-          applyBtn.textContent = 'Apply';
+          var pending = window.ESIApplications ? window.ESIApplications.isPending(promo.formType) : null;
+          applyBtn.disabled = pending !== false;
+          applyBtn.textContent = pending === true ? 'Pending' : pending === null ? 'Checking...' : 'Apply';
           applyBtn.setAttribute('data-form-type', promo.formType);
           applyBtn.addEventListener('click', function () { _openApplyForm(promo.formType); });
           promoWrap.appendChild(applyBtn);
@@ -1266,7 +1317,9 @@ function _renderEchelonGrid(userRoles) {
       if (_userCanApplyForForm(userRoles, form)) {
         var ecApply = document.createElement('button');
         ecApply.className = 'echelon-apply-btn';
-        ecApply.textContent = 'Apply';
+        var pending = window.ESIApplications ? window.ESIApplications.isPending(role.applyForm) : null;
+        ecApply.disabled = pending !== false;
+        ecApply.textContent = pending === true ? 'Pending' : pending === null ? 'Checking...' : 'Apply';
         ecApply.style.setProperty('--ec-color', ecColor);
         ecApply.addEventListener('click', function () { _openApplyForm(role.applyForm); });
         card.appendChild(ecApply);
@@ -1308,12 +1361,54 @@ function _userCanApplyForForm(userRoles, form) {
   return true;
 }
 
+window.ESIApplicationConfig = {
+  ready: _configPromise,
+  get: function () {
+    return {
+      loaded: _configLoaded,
+      forms: _ESI_APP_FORMS,
+      ranks: ESI_RANK_ROLES,
+      echelons: ESI_ECHELON_ROLES,
+      citizen: ESI_CITIZEN_ROLE,
+      creatorQuestions: _creatorQuestions,
+    };
+  },
+  canApply: _userCanApplyForForm,
+};
+
+window.addEventListener('esi-applications-updated', function () {
+  if (!state.loggedIn || !state.user) return;
+  _renderRankTree(state.user.roles || []);
+  _renderEchelonGrid(state.user.roles || []);
+  if (_applyFormType) {
+    var submit = document.getElementById('accountApplySubmit');
+    if (!submit.dataset.submitting) submit.disabled = window.ESIApplications.isPending(_applyFormType) !== false;
+  }
+  var creator = window.ESIApplications && window.ESIApplications.creatorStatus();
+  var section = document.getElementById('accountShopCreatorSection');
+  var creatorSubmit = section && section.querySelector('#creatorFormSubmit');
+  if (creatorSubmit && !creatorSubmit.dataset.submitting) {
+    creatorSubmit.disabled = window.ESIApplications.creatorBlocked();
+    if (window.ESIApplications.creatorFailed()) _creatorFormMsg('Unable to load Creator status. Reopen the account to retry.', 'warn');
+  }
+  if (creator && section && (!section.querySelector('.creator-card--form') || window.ESIApplications.creatorBlocked())) {
+    _creatorStatusData = creator;
+    _renderCreatorSection(creator);
+  } else if (section && window.ESIApplications.creatorFailed() && !section.querySelector('.creator-card--form')) {
+    section.innerHTML = '<div class="creator-loading">Unable to load Creator status. Reopen the account to retry.</div>';
+  }
+});
+
 /* Application form */
 var _applyFormType = null;
 
 function _openApplyForm(formType) {
   var form = _ESI_APP_FORMS[formType];
   if (!form) return;
+  if (!window.ESIApplications || window.ESIApplications.isPending(formType) !== false) {
+    showToast('\u26A0 Application status is unavailable or already pending.', 'warn');
+    return;
+  }
   var userRoles = (state.user && state.user.roles) || [];
   if (!_userCanApplyForForm(userRoles, form)) {
     showToast('\u26A0 You do not meet the requirements for this application.', 'warn');
@@ -1376,6 +1471,8 @@ function _openApplyForm(formType) {
 
 function _closeApplyForm() {
   _applyFormType = null;
+  _applyConfirmPending = false;
+  document.getElementById('accountApplySubmit').classList.remove('account-apply-submit--confirm');
   document.getElementById('accountApplyForm').style.display = 'none';
   document.getElementById('accountModalTabs').style.display = '';
   document.querySelectorAll('.account-tab-panel').forEach(function (p) { p.style.display = ''; });
@@ -1389,6 +1486,11 @@ document.getElementById('accountApplySubmit').addEventListener('click', function
   if (!_applyFormType) return;
   var form = _ESI_APP_FORMS[_applyFormType];
   if (!form) return;
+  if (!window.ESIApplications || window.ESIApplications.isPending(_applyFormType) !== false) {
+    showToast('\u26A0 Application status is unavailable or already pending.', 'warn');
+    window.dispatchEvent(new Event('esi-applications-changed'));
+    return;
+  }
   var userRoles = (state.user && state.user.roles) || [];
   if (!_userCanApplyForForm(userRoles, form)) {
     showToast('\u26A0 You do not meet the requirements for this application.', 'warn');
@@ -1430,27 +1532,37 @@ document.getElementById('accountApplySubmit').addEventListener('click', function
   submitBtn.classList.remove('account-apply-submit--confirm');
   submitBtn.disabled = true;
   submitBtn.textContent = 'Submitting\u2026';
+  submitBtn.dataset.submitting = 'true';
+  var submittedType = _applyFormType;
+  var submittedUserId = state.user && state.user.id;
 
   fetch('/api/applications', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: _applyFormType, answers: answers }),
+    body: JSON.stringify({ type: submittedType, answers: answers }),
   })
-  .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+  .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, status: r.status, data: d }; }); })
   .then(function (result) {
+    if (!state.loggedIn || !state.user || state.user.id !== submittedUserId) return;
     if (result.ok) {
       showToast('\u2713 Application submitted!', 'success');
-      _closeApplyForm();
+      if (_applyFormType === submittedType) _closeApplyForm();
+      window.dispatchEvent(new Event('esi-applications-changed'));
     } else {
+      if (result.status === 409) window.dispatchEvent(new Event('esi-applications-changed'));
       showToast('\u26a0 ' + (result.data.error || 'Failed to submit.'), 'warn');
     }
   })
   .catch(function () {
-    showToast('\u26a0 Network error. Please try again.', 'warn');
+    if (state.loggedIn && state.user && state.user.id === submittedUserId) {
+      showToast('\u26a0 Network error. Please try again.', 'warn');
+    }
   })
   .finally(function () {
-    submitBtn.disabled = false;
+    if (!state.loggedIn || !state.user || state.user.id !== submittedUserId) return;
+    delete submitBtn.dataset.submitting;
+    submitBtn.disabled = !!_applyFormType && window.ESIApplications.isPending(_applyFormType) !== false;
     submitBtn.textContent = 'Submit Application';
   });
 });
@@ -1567,6 +1679,7 @@ function applyLogin(user) {
       if (window.preloadGuildInfoBadge) window.preloadGuildInfoBadge();
       renderProfile(user);
       _renderAccountModal(user.roles || []);
+      window.dispatchEvent(new Event('esi-applications-changed'));
       // re-route to the correct panel based on URL (handles multi-segment paths like /shop/admin)
       var _parts = window.location.pathname.replace(/^\//, '').split('/');
       var _first = _parts[0] || '';
@@ -1618,6 +1731,13 @@ if (savedUser) {
         state.user = _cachedUser;
         updateLoginButton();
         _cachedLoginApplied = true;
+        var _applicationsNav = document.getElementById('applicationsNavItem');
+        if (_applicationsNav) _applicationsNav.style.display = '';
+        if (manageSection) manageSection.style.display = 'block';
+        ['inactivity', 'promotions', 'events-manage', 'guild-health'].forEach(function (panel) {
+            var item = document.querySelector('[data-panel="' + panel + '"]');
+            if (item) item.parentElement.style.display = 'none';
+        });
 
         // immediately restore nav visibility from the last known state
         var _cachedNav = localStorage.getItem('esi_nav_cache');
@@ -1628,7 +1748,6 @@ if (savedUser) {
                 if (_nav.creatorStudio)   { var _e = document.getElementById('creatorStudioNavItem');  if (_e) _e.style.display = ''; }
                 if (_nav.shopAdmin)       { var _e = document.getElementById('shopAdminNavItem');      if (_e) _e.style.display = ''; }
                 if (_nav.questsAdmin)     { var _e = document.getElementById('questsAdminNavItem');     if (_e) _e.style.display = ''; }
-                if (_nav.manage)          { var _e = document.getElementById('manageSection');         if (_e) _e.style.display = 'block'; }
                 if (_nav.inactivity)      { var _e = document.querySelector('[data-panel="inactivity"]');    if (_e) _e.parentElement.style.display = ''; }
                 if (_nav.promotions)      { var _e = document.querySelector('[data-panel="promotions"]');    if (_e) _e.parentElement.style.display = ''; }
                 if (_nav.eventsManage)    { var _e = document.querySelector('[data-panel="events-manage"]'); if (_e) _e.parentElement.style.display = ''; }
@@ -1700,9 +1819,11 @@ fetch('/auth/session', { credentials: 'same-origin' })
                 localStorage.removeItem('esi_user');
                 state.loggedIn = false;
                 state.user     = null;
+                clearApplicationModal();
                 applyPermissions();
             }
             updateLoginButton();
+            window.dispatchEvent(new Event('esi-applications-changed'));
             if (window.questsOnLogin) window.questsOnLogin();
             if (window.questsAdminOnLogin) window.questsAdminOnLogin();
             if (_authFailed) {
@@ -1715,6 +1836,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
         window.esiSessionPending = false;
         // server unreachable, still reveal the button with whatever state we have
         updateLoginButton();
+        window.dispatchEvent(new Event('esi-applications-changed'));
         if (!state.loggedIn && window.questsOnLogin) window.questsOnLogin();
         if (!state.loggedIn && window.questsAdminOnLogin) window.questsAdminOnLogin();
     });
@@ -1748,8 +1870,10 @@ fetch('/auth/session', { credentials: 'same-origin' })
           localStorage.removeItem('esi_user');
           state.loggedIn = false;
           state.user = null;
+          clearApplicationModal();
           updateLoginButton();
           applyPermissions();
+          window.dispatchEvent(new Event('esi-applications-changed'));
           if (window.questsOnLogin) window.questsOnLogin();
           if (window.questsAdminOnLogin) window.questsAdminOnLogin();
           showToast('Your session has ended.', 'info');
@@ -1900,6 +2024,8 @@ fetch('/auth/session', { credentials: 'same-origin' })
     const canPromotions = hasJurorPlus();
     const canEvents     = hasEventsAccess();
     const canGuildHealth = hasParliamentPlus();
+    const applicationsNav = document.getElementById('applicationsNavItem');
+    if (applicationsNav) applicationsNav.style.display = state.loggedIn ? '' : 'none';
 
     const canShop = !isShopBanned();
     const shopNavItem = document.getElementById('shopNavItem');
@@ -1922,7 +2048,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
     if (guildInfoNav) guildInfoNav.style.display = canGuildInfo ? '' : 'none';
     // show management section if any sub-item is visible
     if (manageSection) {
-      manageSection.style.display = (canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canQuestManage || canGuildInfo) ? 'block' : 'none';
+      manageSection.style.display = (state.loggedIn || canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canQuestManage || canGuildInfo) ? 'block' : 'none';
     }
 
     const inactivityNav   = document.querySelector('[data-panel="inactivity"]');
@@ -1938,6 +2064,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
     if (activePanel) {
       var panelId = activePanel.id.replace('panel-', '');
       var blocked =
+        (activePanel.id === 'panel-applications' && !state.loggedIn) ||
         (activePanel.id === 'panel-shop'          && !canShop) ||
         (activePanel.id === 'panel-creator-studio' && !canCreatorStudio) ||
         (activePanel.id === 'panel-shop-admin'    && !canShopAdmin) ||
@@ -1968,7 +2095,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
     if (state.loggedIn) {
       localStorage.setItem('esi_nav_cache', JSON.stringify({
         shop: canShop, creatorStudio: canCreatorStudio, shopAdmin: canShopAdmin, questsAdmin: canQuestManage,
-        manage: !!(canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canQuestManage || canGuildInfo),
+        manage: !!(state.loggedIn || canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canQuestManage || canGuildInfo),
         inactivity: canInactivity, promotions: canPromotions, eventsManage: canEvents,
         guildInfo: canGuildInfo, guildHealth: canGuildHealth,
       }));
@@ -2578,10 +2705,10 @@ fetch('/auth/session', { credentials: 'same-origin' })
   var showToast = window.showToast;
 
   /* panel switching */
-  var _LOGIN_REQUIRED_PANELS = ['quests', 'quests-admin', 'creator-studio', 'shop-admin', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
+  var _LOGIN_REQUIRED_PANELS = ['applications', 'quests', 'quests-admin', 'creator-studio', 'shop-admin', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
 
   function switchToPanel(panel) {
-    const validPanels = ['player', 'guild', 'bot', 'events', 'quests', 'quests-admin', 'shop', 'creator-studio', 'shop-admin', 'profile', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
+    const validPanels = ['player', 'guild', 'bot', 'events', 'applications', 'quests', 'quests-admin', 'shop', 'creator-studio', 'shop-admin', 'profile', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
     let target = validPanels.includes(panel) ? panel : 'player';
 
     // If the panel requires login and user isn't logged in, show auth gate

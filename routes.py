@@ -5076,8 +5076,254 @@ def admin_creator_request_reject(req_id):
 _APPLICATIONS_LOCK = _threading.Lock()
 
 
+def _load_applications():
+    try:
+        if os.path.getsize(_APPLICATIONS_JSON) > 10 * 1024 * 1024:
+            raise ValueError("Applications file is too large")
+        with open(_APPLICATIONS_JSON, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"applications": []}
+    if (not isinstance(data, dict)
+            or not isinstance(data.get("applications"), list)
+            or any(not isinstance(entry, dict) for entry in data["applications"])):
+        raise ValueError("Invalid applications file")
+    return data
+
+
+def _update_application(application_id, **changes):
+    with _APPLICATIONS_LOCK:
+        data = _load_applications()
+        for entry in data["applications"]:
+            if entry.get("id") == application_id and entry.get("status") == "pending":
+                entry.update(changes)
+                _save_json_file(_APPLICATIONS_JSON, data)
+                return True
+    return False
+
+
+def _application_store_error(exc):
+    app.logger.error("Application store unavailable: %s", exc)
+    return jsonify({"error": "Applications are temporarily unavailable."}), 503
+
+
+def _require_application_bot():
+    expected = (os.environ.get("ESI_APPLICATION_BOT_TOKEN") or "").strip()
+    provided = (request.headers.get("X-ESI-Application-Token") or "").strip()
+    if not expected:
+        return jsonify({"error": "Application monitoring is not configured."}), 503
+    try:
+        valid = secrets.compare_digest(provided, expected)
+    except TypeError:
+        valid = False
+    if not valid:
+        return jsonify({"error": "Forbidden"}), 403
+    return None
+
+
+@app.route("/api/applications", methods=["GET"])
+@rate_limit(60)
+def my_applications():
+    user, err = _require_login()
+    if err:
+        return err
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            entries = [
+                {
+                    "id": entry.get("id"),
+                    "type": entry.get("type"),
+                    "title": entry.get("title"),
+                    "questions": entry.get("questions", []),
+                    "answers": entry.get("answers", []),
+                    "submitted_at": entry.get("submitted_at"),
+                    "status": entry.get("status"),
+                    "poll_expires_at": entry.get("poll_expires_at"),
+                    "delivery_status": entry.get("delivery_status") or (
+                        "posted" if entry.get("poll_message_id") else "needs_review"
+                    ),
+                }
+                for entry in data["applications"]
+                if entry.get("discord_id") == user.get("id") and entry.get("status") == "pending"
+            ]
+    except (OSError, ValueError) as exc:
+        return _application_store_error(exc)
+    response = jsonify({"applications": entries})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/internal/application-polls", methods=["GET"])
+def application_polls_for_bot():
+    err = _require_application_bot()
+    if err:
+        return err
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            entries = [
+                {
+                    "id": entry["id"],
+                    "poll_message_id": entry["poll_message_id"],
+                    "poll_channel_id": entry["poll_channel_id"],
+                    "poll_expires_at": entry.get("poll_expires_at"),
+                }
+                for entry in data["applications"]
+                if entry.get("status") == "pending" and entry.get("id")
+                and entry.get("poll_message_id") and entry.get("poll_channel_id")
+            ]
+    except (OSError, ValueError) as exc:
+        return _application_store_error(exc)
+    response = jsonify({"applications": entries})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/internal/application-polls/<application_id>/complete", methods=["POST"])
+def complete_application_poll(application_id):
+    err = _require_application_bot()
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    message_id = body.get("poll_message_id") if isinstance(body, dict) else None
+    if not isinstance(message_id, str) or not message_id:
+        return jsonify({"error": "Poll message ID is required."}), 400
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            original = data["applications"]
+            remaining = [
+                entry for entry in original
+                if not (entry.get("id") == application_id
+                        and entry.get("status") == "pending"
+                        and entry.get("poll_message_id") == message_id)
+            ]
+            removed = len(remaining) != len(original)
+            if removed:
+                data["applications"] = remaining
+                _save_json_file(_APPLICATIONS_JSON, data)
+    except (OSError, ValueError) as exc:
+        return _application_store_error(exc)
+    return jsonify({"ok": True, "removed": removed})
+
+
+def _attach_application_poll(application_id, channel_id, message, manual=False):
+    poll_id = str(message.get("id") or "")
+    poll = message.get("poll")
+    if not poll_id or not isinstance(poll, dict):
+        raise ValueError("Discord message is not a poll")
+    with _APPLICATIONS_LOCK:
+        data = _load_applications()
+        target = None
+        for entry in data["applications"]:
+            if entry.get("status") != "pending":
+                continue
+            if entry.get("id") == application_id:
+                target = entry
+            elif (str(entry.get("poll_channel_id") or "") == str(channel_id)
+                  and str(entry.get("poll_message_id") or "") == poll_id):
+                raise ValueError("Poll is already linked to another application")
+        if target is None:
+            return False
+        if manual and target.get("delivery_status") in ("posting", "poll_posting"):
+            raise ValueError("Application delivery is still in progress")
+        if target.get("poll_message_id") and str(target["poll_message_id"]) != poll_id:
+            raise ValueError("Application already has a different poll")
+        target.update({
+            "poll_channel_id": str(channel_id),
+            "poll_message_id": poll_id,
+            "poll_expires_at": poll.get("expiry"),
+            "delivery_status": "posted",
+        })
+        _save_json_file(_APPLICATIONS_JSON, data)
+        return True
+
+
+@app.route("/api/internal/application-polls/<application_id>/link", methods=["POST"])
+def link_application_poll(application_id):
+    err = _require_application_bot()
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    channel_id = body.get("channel_id") if isinstance(body, dict) else None
+    message_id = body.get("poll_message_id") if isinstance(body, dict) else None
+    if not all(isinstance(value, str) and value.isdigit() for value in (channel_id, message_id)):
+        return jsonify({"error": "Valid channel and poll message IDs are required."}), 400
+    if not DISCORD_TOKEN:
+        return jsonify({"error": "Discord is not configured."}), 503
+    try:
+        response = requests.get(
+            f"{DISCORD_API}/channels/{channel_id}/messages/{message_id}",
+            headers=_discord_headers(), timeout=10,
+        )
+        if not response.ok:
+            return jsonify({"error": "Could not retrieve the Discord poll."}), 502
+        message = response.json()
+        if not isinstance(message, dict) or str(message.get("id")) != message_id:
+            return jsonify({"error": "Invalid Discord poll response."}), 502
+        linked = _attach_application_poll(application_id, channel_id, message, manual=True)
+    except requests.RequestException:
+        return jsonify({"error": "Could not retrieve the Discord poll."}), 502
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except OSError as exc:
+        return _application_store_error(exc)
+    return jsonify({"ok": True, "linked": linked})
+
+
+@app.route("/api/internal/application-polls/unlinked", methods=["GET"])
+def unlinked_application_polls():
+    err = _require_application_bot()
+    if err:
+        return err
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            entries = [
+                {key: entry.get(key) for key in (
+                    "id", "type", "title", "discord_id", "username", "submitted_at", "delivery_status",
+                )}
+                for entry in data["applications"]
+                if entry.get("status") == "pending" and not entry.get("poll_message_id")
+            ]
+    except (OSError, ValueError) as exc:
+        return _application_store_error(exc)
+    response = jsonify({"applications": entries})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/internal/application-polls/<application_id>/clear-unlinked", methods=["POST"])
+def clear_unlinked_application(application_id):
+    err = _require_application_bot()
+    if err:
+        return err
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("confirm") is not True:
+        return jsonify({"error": "Explicit confirmation is required."}), 400
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            original = data["applications"]
+            remaining = [
+                entry for entry in original
+                if not (entry.get("id") == application_id
+                        and entry.get("status") == "pending"
+                        and entry.get("delivery_status") not in ("posting", "poll_posting")
+                        and not entry.get("poll_message_id"))
+            ]
+            removed = len(remaining) != len(original)
+            if removed:
+                data["applications"] = remaining
+                _save_json_file(_APPLICATIONS_JSON, data)
+    except (OSError, ValueError) as exc:
+        return _application_store_error(exc)
+    return jsonify({"ok": True, "removed": removed})
+
+
 @app.route("/api/applications", methods=["POST"])
-@rate_limit(2, 600)
+@rate_limit(10, 600)
 def submit_application():
     """Submit a guild application (rank, echelon role)."""
     user, err = _require_login()
@@ -5108,30 +5354,31 @@ def submit_application():
     matches = _load_json_file(_USERNAME_MATCHES_JSON)
     mc_username = _mc_username(discord_id, matches)
     now_iso = _points_datetime.now(_points_timezone.utc).isoformat()
-    with _APPLICATIONS_LOCK:
-        data = _load_json_file(_APPLICATIONS_JSON)
-        if not isinstance(data, dict) or "applications" not in data:
-            data = {"applications": []}
-        # prevent duplicate pending applications of the same type
-        for existing in data["applications"]:
-            if (existing.get("discord_id") == discord_id
-                    and existing.get("type") == form_type
-                    and existing.get("status") == "pending"):
-                return jsonify({"error": "You already have a pending application for this."}), 409
-        entry = {
-            "id": str(_uuid_mod.uuid4()),
-            "type": form_type,
-            "title": form["title"],
-            "discord_id": discord_id,
-            "username": user.get("nick") or user.get("username", ""),
-            "mc_username": mc_username,
-            "questions": form["questions"],
-            "answers": answers,
-            "submitted_at": now_iso,
-            "status": "pending",
-        }
-        data["applications"].append(entry)
-        _save_json_file(_APPLICATIONS_JSON, data)
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            for existing in data["applications"]:
+                if (existing.get("discord_id") == discord_id
+                        and existing.get("type") == form_type
+                        and existing.get("status") == "pending"):
+                    return jsonify({"error": "You already have a pending application for this."}), 409
+            entry = {
+                "id": str(_uuid_mod.uuid4()),
+                "type": form_type,
+                "title": form["title"],
+                "discord_id": discord_id,
+                "username": user.get("nick") or user.get("username", ""),
+                "mc_username": mc_username,
+                "questions": form["questions"],
+                "answers": answers,
+                "submitted_at": now_iso,
+                "status": "pending",
+                "delivery_status": "posting",
+            }
+            data["applications"].append(entry)
+            _save_json_file(_APPLICATIONS_JSON, data)
+    except (OSError, ValueError) as exc:
+        return _application_store_error(exc)
     # post to Discord in the background so the response is fast
     _post_application_discord(entry)
     return jsonify({"ok": True, "id": entry["id"]})
@@ -5200,7 +5447,7 @@ def _post_messages(url, headers, messages, first_json_extra=None):
         if idx == 0:
             first_resp = resp
         if not resp.ok:
-            break
+            return resp
     return first_resp
 
 
@@ -5220,14 +5467,80 @@ def _discord_headers():
     return {"Authorization": f"Bot {DISCORD_TOKEN}", "Content-Type": "application/json"}
 
 
+class _ApplicationDeliveryError(Exception):
+    def __init__(self, message, uncertain=False):
+        super().__init__(message)
+        self.uncertain = uncertain
+
+
+def _check_application_response(response, action):
+    if response is None or not response.ok:
+        status = response.status_code if response is not None else "unknown"
+        raise _ApplicationDeliveryError(f"{action} failed (HTTP {status})")
+
+
+def _post_application_poll(entry, channel, headers, poll_q, poll_hours):
+    application_id = entry["id"]
+    marker = f"Application ID: {application_id}"
+    if not _update_application(
+        application_id, delivery_status="poll_posting",
+        poll_channel_id=str(channel), poll_marker=marker,
+        poll_requested_at=_dt.now(_tz.utc).isoformat(),
+    ):
+        raise _ApplicationDeliveryError("Application is no longer pending")
+    try:
+        response = requests.post(
+            f"{DISCORD_API}/channels/{channel}/messages",
+            json={
+                "content": marker,
+                "allowed_mentions": {"parse": []},
+                "poll": _discord_poll_object(poll_q, poll_hours),
+            },
+            headers=headers, timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise _ApplicationDeliveryError("Poll creation could not be confirmed", uncertain=True) from exc
+    if not response.ok:
+        raise _ApplicationDeliveryError(
+            f"Poll creation failed (HTTP {response.status_code})",
+            uncertain=response.status_code >= 500,
+        )
+    try:
+        message = response.json()
+        message_id = str(message["id"] or "")
+        poll = message.get("poll")
+        if not message_id or not isinstance(poll, dict):
+            raise ValueError("Missing poll details")
+        expiry = poll.get("expiry")
+        _update_application(
+            application_id, delivery_status="posted",
+            poll_message_id=message_id, poll_expires_at=expiry,
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise _ApplicationDeliveryError("Poll creation could not be recorded", uncertain=True) from exc
+
+
 def _post_application_discord(entry):
     """Fire-and-forget: post the application to Discord in a background thread."""
     def _worker():
         try:
             _do_post_application_discord(entry)
         except Exception as exc:
-            import sys
-            print(f"[APP] Discord post failed for {entry.get('type')}: {exc}", file=sys.stderr)
+            try:
+                with _APPLICATIONS_LOCK:
+                    data = _load_applications()
+                    for stored in data["applications"]:
+                        if stored.get("id") != entry["id"] or stored.get("status") != "pending":
+                            continue
+                        if not stored.get("poll_message_id"):
+                            uncertain = (exc.uncertain if isinstance(exc, _ApplicationDeliveryError)
+                                         else stored.get("delivery_status") == "poll_posting")
+                            stored["delivery_status"] = "needs_review" if uncertain else "failed"
+                            _save_json_file(_APPLICATIONS_JSON, data)
+                        break
+            except (OSError, ValueError):
+                app.logger.exception("Could not record application delivery failure for %s", entry.get("id"))
+            app.logger.error("Application delivery failed for %s: %s", entry.get("id"), exc)
     _threading.Thread(target=_worker, daemon=True).start()
 
 
@@ -5235,7 +5548,7 @@ def _do_post_application_discord(entry):
     form_type = entry["type"]
     dc = _APPLICATION_DISCORD.get(form_type)
     if not dc or not DISCORD_TOKEN:
-        return
+        raise _ApplicationDeliveryError("Discord application posting is not configured")
 
     channel = dc["dev_channel"] if DEV_MODE else dc["channel"]
     headers = _discord_headers()
@@ -5262,15 +5575,10 @@ def _do_post_application_discord(entry):
         messages,
         first_json_extra=first_extra,
     )
-    if not resp.ok:
-        return
+    _check_application_response(resp, "Application message")
 
     # poll as a follow-up message
-    requests.post(
-        f"{DISCORD_API}/channels/{channel}/messages",
-        json={"poll": _discord_poll_object(poll_q, poll_hours)},
-        headers=headers, timeout=15,
-    )
+    _post_application_poll(entry, channel, headers, poll_q, poll_hours)
 
 
 def _post_grand_duke(entry, dc, channel, headers, messages, poll_q, poll_hours):
@@ -5301,14 +5609,13 @@ def _post_grand_duke(entry, dc, channel, headers, messages, poll_q, poll_hours):
     else:
         # post app in channel → public thread from it
         if not messages:
-            return
+            raise _ApplicationDeliveryError("Application message is empty")
         mr = requests.post(
             f"{DISCORD_API}/channels/{channel}/messages",
             json={"content": messages[0]},
             headers=headers, timeout=15,
         )
-        if not mr.ok:
-            return
+        _check_application_response(mr, "Application message")
         msg_id = mr.json().get("id")
         tr = requests.post(
             f"{DISCORD_API}/channels/{channel}/messages/{msg_id}/threads",
@@ -5317,23 +5624,24 @@ def _post_grand_duke(entry, dc, channel, headers, messages, poll_q, poll_hours):
             headers=headers, timeout=15,
         )
 
-    if not tr.ok:
-        return
+    _check_application_response(tr, "Application thread")
     thread_id = tr.json().get("id")
+    if not thread_id:
+        raise _ApplicationDeliveryError("Application thread has no ID")
+    _update_application(entry["id"], poll_channel_id=str(thread_id))
 
     # if private thread, the app text goes inside (all message chunks)
     if has_parli:
-        _post_messages(f"{DISCORD_API}/channels/{thread_id}/messages", headers, messages)
+        response = _post_messages(f"{DISCORD_API}/channels/{thread_id}/messages", headers, messages)
+        _check_application_response(response, "Application message")
     else:
         # for public-thread path, first chunk was posted in channel already
-        _post_messages(f"{DISCORD_API}/channels/{thread_id}/messages", headers, messages[1:])
+        if messages[1:]:
+            response = _post_messages(f"{DISCORD_API}/channels/{thread_id}/messages", headers, messages[1:])
+            _check_application_response(response, "Application message")
 
     # poll inside the thread
-    requests.post(
-        f"{DISCORD_API}/channels/{thread_id}/messages",
-        json={"poll": _discord_poll_object(poll_q, poll_hours)},
-        headers=headers, timeout=15,
-    )
+    _post_application_poll(entry, thread_id, headers, poll_q, poll_hours)
 
     # pings
     if has_parli:
@@ -5386,6 +5694,161 @@ def _post_grand_duke(entry, dc, channel, headers, messages, poll_q, poll_hours):
                   "allowed_mentions": {"roles": [_PARLI_PARLI_ROLE]}},
             headers=headers, timeout=15,
         )
+
+
+_APPLICATION_LEGACY_CHECKS = {}
+
+
+def _application_timestamp(value):
+    try:
+        parsed = _dt.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=_tz.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _application_message_history(channel_id, params):
+    response = requests.get(
+        f"{DISCORD_API}/channels/{channel_id}/messages",
+        params=params, headers=_discord_headers(), timeout=10,
+    )
+    if not response.ok:
+        raise _ApplicationDeliveryError(f"Poll lookup failed (HTTP {response.status_code})")
+    messages = response.json()
+    if not isinstance(messages, list):
+        raise _ApplicationDeliveryError("Poll lookup returned invalid messages")
+    return [message for message in messages if isinstance(message, dict)]
+
+
+def _recover_marked_application_poll(entry, bot_id):
+    channel_id = entry.get("poll_channel_id")
+    marker = entry.get("poll_marker")
+    if not channel_id or not marker:
+        return False
+    requested = _application_timestamp(entry.get("poll_requested_at"))
+    if requested and (_dt.now(_tz.utc) - requested).total_seconds() < 30:
+        return False
+    before = None
+    for _ in range(10):
+        params = {"limit": 100}
+        if before:
+            params["before"] = before
+        messages = _application_message_history(channel_id, params)
+        if not messages:
+            break
+        matches = [
+            message for message in messages
+            if message.get("content") == marker and isinstance(message.get("poll"), dict)
+            and (message.get("author") or {}).get("id") == bot_id
+        ]
+        if len(matches) == 1:
+            return _attach_application_poll(entry["id"], channel_id, matches[0])
+        if len(matches) > 1:
+            return False
+        oldest = messages[-1]
+        oldest_at = _application_timestamp(oldest.get("timestamp"))
+        if requested and oldest_at and oldest_at < requested - timedelta(minutes=1):
+            break
+        before = oldest.get("id")
+        if len(messages) < 100 or not before:
+            break
+    return False
+
+
+def _recover_legacy_application_poll(entry, bot_id):
+    dc = _APPLICATION_DISCORD.get(entry.get("type"))
+    submitted = _application_timestamp(entry.get("submitted_at"))
+    if not dc or dc.get("use_thread") or not submitted:
+        return False
+    channel_id = dc["dev_channel"] if DEV_MODE else dc["channel"]
+    after_ms = int((submitted - timedelta(minutes=5)).timestamp() * 1000)
+    after_id = str(max(0, (after_ms - 1420070400000) << 22))
+    messages = _application_message_history(channel_id, {"limit": 100, "after": after_id})
+    messages = [
+        message for message in messages
+        if (stamp := _application_timestamp(message.get("timestamp")))
+        and submitted - timedelta(minutes=5) <= stamp <= submitted + timedelta(minutes=30)
+    ]
+    title = entry.get("title") or entry.get("type") or ""
+    mention = f"<@{entry.get('discord_id', '')}>"
+    headers = [
+        message for message in messages
+        if f"# {title}\nSubmitted by " in (message.get("content") or "")
+        and mention in (message.get("content") or "")
+        and (message.get("author") or {}).get("id") == bot_id
+    ]
+    if len(headers) != 1:
+        return False
+    author_id = (headers[0].get("author") or {}).get("id")
+    header_time = _application_timestamp(headers[0].get("timestamp"))
+    question = f"{entry.get('mc_username', 'Unknown')} {title.replace(' Application', '')}"[:300]
+    polls = [
+        message for message in messages
+        if author_id and (message.get("author") or {}).get("id") == author_id
+        and (_application_timestamp(message.get("timestamp")) or submitted) >= header_time
+        and isinstance(message.get("poll"), dict)
+        and (message["poll"].get("question") or {}).get("text") == question
+    ]
+    return len(polls) == 1 and _attach_application_poll(entry["id"], channel_id, polls[0])
+
+
+def _mark_interrupted_application_deliveries():
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            changed = False
+            for entry in data["applications"]:
+                if (entry.get("status") == "pending"
+                        and entry.get("delivery_status") in ("posting", "poll_posting")):
+                    entry["delivery_status"] = "needs_review"
+                    changed = True
+            if changed:
+                _save_json_file(_APPLICATIONS_JSON, data)
+    except (OSError, ValueError) as exc:
+        app.logger.error("Could not mark interrupted application deliveries: %s", exc)
+
+
+def _reconcile_application_deliveries():
+    try:
+        with _APPLICATIONS_LOCK:
+            data = _load_applications()
+            pending = [
+                dict(entry) for entry in data["applications"]
+                if entry.get("status") == "pending" and entry.get("id") and not entry.get("poll_message_id")
+            ]
+    except (OSError, ValueError) as exc:
+        app.logger.error("Could not reconcile application deliveries: %s", exc)
+        return
+    if not pending or not DISCORD_TOKEN:
+        return
+    try:
+        response = requests.get(f"{DISCORD_API}/users/@me", headers=_discord_headers(), timeout=10)
+        if not response.ok:
+            return
+        bot_id = str(response.json().get("id") or "")
+    except (requests.RequestException, ValueError, AttributeError):
+        return
+    if not bot_id:
+        return
+    now = time()
+    for entry in pending:
+        try:
+            if entry.get("poll_marker"):
+                _recover_marked_application_poll(entry, bot_id)
+            elif not entry.get("delivery_status") and now - _APPLICATION_LEGACY_CHECKS.get(entry["id"], 0) >= 300:
+                _APPLICATION_LEGACY_CHECKS[entry["id"]] = now
+                _recover_legacy_application_poll(entry, bot_id)
+        except (OSError, ValueError, requests.RequestException, _ApplicationDeliveryError) as exc:
+            app.logger.warning("Could not reconcile application %s: %s", entry["id"], exc)
+
+
+def _application_delivery_worker():
+    while True:
+        try:
+            _reconcile_application_deliveries()
+        except Exception:
+            app.logger.exception("Application delivery reconciliation failed")
+        _threading.Event().wait(60)
 
 
 @app.route("/api/player/<username>/rank-history")
@@ -12045,6 +12508,8 @@ _publish_route_registry()
 if __name__ == "__main__":
     _auction_worker_on = start_auction_close_worker()
     start_weekly_quest_announcement_worker()
+    _mark_interrupted_application_deliveries()
+    _threading.Thread(target=_application_delivery_worker, daemon=True).start()
     print()
     print("  ESI Routes Service")
     print("  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")

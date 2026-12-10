@@ -81,6 +81,7 @@
         var cached;
         try { cached = JSON.parse(u); } catch(e) { cached = null; }
         if (cached) {
+          css += '#manageSection{display:block!important}#applicationsNavItem{display:list-item!important}';
           // Upgrade button CSS: collapse content until MutationObserver fills it
           btnS.textContent = '#loginBtn{opacity:1!important;background:var(--online,#3BA55C)!important;box-shadow:0 2px 12px rgba(var(--online-rgb,59,165,92),0.35)!important;font-size:0!important;line-height:0!important}#loginBtn svg{display:none!important}';
           // Fill login button the instant React mounts it (before first paint)
@@ -111,22 +112,20 @@
           });
           obs.observe(document.documentElement, { childList: true, subtree: true });
           var nc = localStorage.getItem('esi_nav_cache');
+          var n = {};
           if (nc) {
             try {
-              var n = JSON.parse(nc);
+              n = JSON.parse(nc) || {};
               if (n.creatorStudio) css += '#creatorStudioNavItem{display:list-item!important}';
               if (n.shopAdmin) css += '#shopAdminNavItem{display:list-item!important}';
               if (n.questsAdmin) css += '#questsAdminNavItem{display:list-item!important}';
               if (n.guildInfo) css += '#guildInfoNavItem{display:list-item!important}';
-              if (n.manage) {
-                css += '#manageSection{display:block!important}';
-                if (!n.inactivity) css += '#manageSection li:has([data-panel="inactivity"]){display:none!important}';
-                if (!n.promotions) css += '#manageSection li:has([data-panel="promotions"]){display:none!important}';
-                if (!n.eventsManage) css += '#manageSection li:has([data-panel="events-manage"]){display:none!important}';
-                if (!n.guildHealth) css += '#manageSection li:has([data-panel="guild-health"]){display:none!important}';
-              }
             } catch(e) {}
           }
+          if (!n.inactivity) css += '#manageSection li:has([data-panel="inactivity"]){display:none!important}';
+          if (!n.promotions) css += '#manageSection li:has([data-panel="promotions"]){display:none!important}';
+          if (!n.eventsManage) css += '#manageSection li:has([data-panel="events-manage"]){display:none!important}';
+          if (!n.guildHealth) css += '#manageSection li:has([data-panel="guild-health"]){display:none!important}';
         }
       }
       if (css) {

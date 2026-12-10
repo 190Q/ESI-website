@@ -184,6 +184,7 @@ Common optional variables:
 | `FLASK_SECRET_KEY` | Session key, shared by the website and the control panel (they use one login); auto-generated and persisted to `.flask_secret` if unset. |
 | `ESI_GATEWAY_SECRET` | Internal secret shared between the gateway and routes (auto-generated if unset). |
 | `ESI_INTERNAL_BULK_TOKEN` | Shared token guarding the internal bulk-cache endpoint. |
+| `ESI_APPLICATION_BOT_TOKEN` | Shared secret used by ESI-Bot and the local application-poll recovery tool. |
 | `ESI_RUN_AUCTION_WORKER` | Force the auction-close worker on/off (default: on except in dev mode). |
 | `ESI_BOT_SCREEN_NAME` / `ESI_TRACKERS_SCREEN_NAME` | `screen` session names the panel controls (defaults `esi-bot`, `esi-bot-trackers`). |
 | `ESI_SERVER_TIMEZONE` / `TZ` | Timezone used when displaying dates (defaults to the system zone). |
@@ -227,6 +228,32 @@ python3 scripts/test_local.py --base http://localhost:5000 --verbose
 pip install playwright && playwright install chromium
 python3 scripts/test_ui.py --headed --slowmo 250
 ```
+
+### Application polls and recovery
+
+Set `ESI_APPLICATION_BOT_TOKEN` to the same long, randomly generated secret in the website environment and ESI-Bot's `.env`. Restart the website services and bot after changing it. Keep the value private and do not commit it. On the website, `.env.local` overrides `.env` and the process environment. The bot reads its own environment and `.env`.
+
+The bot monitors linked polls through token-authenticated endpoints on `http://127.0.0.1:5000`; these endpoints accept local connections only. The website and bot must share that loopback interface. The bot also needs access to the poll channels or threads and their message history.
+
+Older applications or interrupted deliveries may have no linked poll. From the website host, list these records:
+
+```bash
+python3 scripts/application_polls.py list
+```
+
+Before linking, manually check the application ID and locate the matching poll in Discord. The server verifies that the message is a poll, but cannot determine whether it belongs to the application. Use the actual channel/thread ID and poll message ID:
+
+```bash
+python3 scripts/application_polls.py link <application-uuid> <channel-id> <poll-message-id> --verified
+```
+
+Only if manual checks confirm that an unlinked application should be removed, clear it explicitly:
+
+```bash
+python3 scripts/application_polls.py clear <application-uuid> --verified
+```
+
+Do not clear an application with an active poll or an uncertain outcome. Wait for any `posting` or `poll_posting` delivery to finish and list again; the server refuses to clear records while they are being posted. The tool reads the secret from the environment or the website's `.env` / `.env.local`, never from a command-line argument.
 
 ---
 

@@ -9,6 +9,7 @@ const dashboardScripts = [
   'download-views.js',
   'auth-gate.js',
   'app.js',
+  'applications.js',
   'themes.js',
   'graph-shared.js',
   'custom-select.js',
