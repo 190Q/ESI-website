@@ -54,20 +54,12 @@
     }) + ' UTC';
   }
 
-  function renderAccessMessage(message, login) {
+  function renderAccessMessage(message) {
     panel.innerHTML =
       '<div class="quest-access">' +
         '<h1 class="panel-title">Quest Board</h1>' +
         '<p>' + esc(message) + '</p>' +
-        (login ? '<button class="quest-btn quest-btn--primary" id="questLoginBtn">Login with Discord</button>' : '') +
       '</div>';
-    var loginButton = document.getElementById('questLoginBtn');
-    if (loginButton) {
-      loginButton.addEventListener('click', function () {
-        var navLogin = document.getElementById('loginBtn');
-        if (navLogin) navLogin.click();
-      });
-    }
   }
 
   function buildShell() {
@@ -460,17 +452,17 @@
 
   function loadBoard(force) {
     if (!panel.classList.contains('active') && !force) return;
+    if (window.esiSessionPending) {
+      buildShell();
+      return;
+    }
     if (!window.state || !window.state.loggedIn) {
-      if (window.esiSessionPending) {
-        buildShell();
-        return;
-      }
       board = null;
       loaded = false;
       dataUser = null;
       if (cycleTimer) { clearTimeout(cycleTimer); cycleTimer = null; }
       if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-      if (!panel.querySelector('#questLoginBtn')) renderAccessMessage('Log in with Discord to view the quest board.', true);
+      panel.innerHTML = '';
       return;
     }
     var user = String((window.state.user || {}).id || '');
@@ -505,7 +497,7 @@
           loaded = false;
           if (cycleTimer) { clearTimeout(cycleTimer); cycleTimer = null; }
           if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-          renderAccessMessage(result.data.error || 'Quest board is unavailable.', false);
+          renderAccessMessage(result.data.error || 'Quest board is unavailable.');
         } else if (loaded) {
           showToast(result.data.error || 'Unable to refresh quests.', 'warn');
           if (!cycleTimer) refreshAfter(60000);
@@ -540,7 +532,7 @@
   }).observe(panel, { attributes: true, attributeFilter: ['class'] });
 
   window.questsOnLogin = function () {
-    if (panel.classList.contains('active')) loadBoard(true);
+    if (!window.state || !window.state.loggedIn || panel.classList.contains('active')) loadBoard(true);
   };
   window.loadQuestBoard = function () { loadBoard(true); };
   if (panel.classList.contains('active')) loadBoard();

@@ -473,6 +473,7 @@
       if (!target) return;
       // if it's a restricted panels, just ignore the click
       if (target === 'shop'          && isShopBanned()) return;
+      if (target === 'quests'        && !state.loggedIn) return;
       if (target === 'inactivity'    && !hasParliamentPlus()) return;
       if (target === 'promotions'    && !hasJurorPlus()) return;
       if (target === 'events-manage' && !hasEventsAccess()) return;
@@ -1820,11 +1821,10 @@ fetch('/auth/session', { credentials: 'same-origin' })
                 state.loggedIn = false;
                 state.user     = null;
                 clearApplicationModal();
-                applyPermissions();
             }
             updateLoginButton();
+            applyPermissions();
             window.dispatchEvent(new Event('esi-applications-changed'));
-            if (window.questsOnLogin) window.questsOnLogin();
             if (window.questsAdminOnLogin) window.questsAdminOnLogin();
             if (_authFailed) {
                 _authFailed = false;
@@ -1836,8 +1836,8 @@ fetch('/auth/session', { credentials: 'same-origin' })
         window.esiSessionPending = false;
         // server unreachable, still reveal the button with whatever state we have
         updateLoginButton();
+        if (!state.loggedIn) applyPermissions();
         window.dispatchEvent(new Event('esi-applications-changed'));
-        if (!state.loggedIn && window.questsOnLogin) window.questsOnLogin();
         if (!state.loggedIn && window.questsAdminOnLogin) window.questsAdminOnLogin();
     });
 
@@ -1874,7 +1874,6 @@ fetch('/auth/session', { credentials: 'same-origin' })
           updateLoginButton();
           applyPermissions();
           window.dispatchEvent(new Event('esi-applications-changed'));
-          if (window.questsOnLogin) window.questsOnLogin();
           if (window.questsAdminOnLogin) window.questsAdminOnLogin();
           showToast('Your session has ended.', 'info');
         }
@@ -2020,6 +2019,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
     const activePanel = document.querySelector('.panel.active');
     // server-confirmed guild-info access only applies while logged in
     if (!state.loggedIn) window._guildInfoServerAccess = false;
+    if (!state.loggedIn && !window.esiSessionPending && window.questsOnLogin) window.questsOnLogin();
     const canInactivity = hasParliamentPlus();
     const canPromotions = hasJurorPlus();
     const canEvents     = hasEventsAccess();
@@ -2030,6 +2030,9 @@ fetch('/auth/session', { credentials: 'same-origin' })
     const canShop = !isShopBanned();
     const shopNavItem = document.getElementById('shopNavItem');
     if (shopNavItem) shopNavItem.style.display = canShop ? '' : 'none';
+
+    const questsNavItem = document.getElementById('questsNavItem');
+    if (questsNavItem) questsNavItem.style.display = state.loggedIn && !window.esiSessionPending ? '' : 'none';
 
     const canCreatorStudio = hasCreatorAccess();
     const creatorStudioNav = document.getElementById('creatorStudioNavItem');
@@ -2064,18 +2067,19 @@ fetch('/auth/session', { credentials: 'same-origin' })
     if (activePanel) {
       var panelId = activePanel.id.replace('panel-', '');
       var blocked =
-        (activePanel.id === 'panel-applications' && !state.loggedIn) ||
-        (activePanel.id === 'panel-shop'          && !canShop) ||
+        (activePanel.id === 'panel-applications'   && !state.loggedIn) ||
+        (activePanel.id === 'panel-shop'           && !canShop) ||
+        (activePanel.id === 'panel-quests'         && !state.loggedIn && !window.esiSessionPending) ||
         (activePanel.id === 'panel-creator-studio' && !canCreatorStudio) ||
-        (activePanel.id === 'panel-shop-admin'    && !canShopAdmin) ||
-        (activePanel.id === 'panel-quests-admin'  && !canQuestManage && !questAccessPending() && (state.loggedIn || !window.esiSessionPending)) ||
-        (activePanel.id === 'panel-inactivity'    && !canInactivity) ||
-        (activePanel.id === 'panel-promotions'    && !canPromotions) ||
-        (activePanel.id === 'panel-guild-health'  && !canGuildHealth) ||
-        (activePanel.id === 'panel-events-manage' && !canEvents) ||
-        (activePanel.id === 'panel-guild-info'    && !canGuildInfo);
+        (activePanel.id === 'panel-shop-admin'     && !canShopAdmin) ||
+        (activePanel.id === 'panel-quests-admin'   && !canQuestManage && !questAccessPending() && (state.loggedIn || !window.esiSessionPending)) ||
+        (activePanel.id === 'panel-inactivity'     && !canInactivity) ||
+        (activePanel.id === 'panel-promotions'     && !canPromotions) ||
+        (activePanel.id === 'panel-guild-health'   && !canGuildHealth) ||
+        (activePanel.id === 'panel-events-manage'  && !canEvents) ||
+        (activePanel.id === 'panel-guild-info'     && !canGuildInfo);
       if (blocked) {
-        if (!state.loggedIn && panelId !== 'shop' && _LOGIN_REQUIRED_PANELS.indexOf(panelId) !== -1 && window.renderAuthGate) {
+        if (!state.loggedIn && panelId !== 'shop' && panelId !== 'quests' && _LOGIN_REQUIRED_PANELS.indexOf(panelId) !== -1 && window.renderAuthGate) {
           window.renderAuthGate(activePanel);
         } else if (panelId === 'shop' && !canShop) {
           document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -2710,6 +2714,8 @@ fetch('/auth/session', { credentials: 'same-origin' })
   function switchToPanel(panel) {
     const validPanels = ['player', 'guild', 'bot', 'events', 'applications', 'quests', 'quests-admin', 'shop', 'creator-studio', 'shop-admin', 'profile', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
     let target = validPanels.includes(panel) ? panel : 'player';
+
+    if (target === 'quests' && !state.loggedIn && !window.esiSessionPending) target = 'player';
 
     // If the panel requires login and user isn't logged in, show auth gate
     if (_LOGIN_REQUIRED_PANELS.indexOf(target) !== -1 && !state.loggedIn) {

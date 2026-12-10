@@ -43,7 +43,7 @@ export default function Sidebar() {
                 <span className="nav-label">Shop</span>
               </a>
             </li>
-            <li id="questsNavItem">
+            <li id="questsNavItem" style={{ display: 'none' }}>
               <a href="#" className="nav-item" data-panel="quests">
                 <span className="nav-icon"><TicketIcon /></span>
                 <span className="nav-label">Quest Board</span>

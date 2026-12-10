@@ -760,9 +760,14 @@ class QuestBrowserTests(unittest.TestCase):
             };
             window.startupState = {publicActive: false, otherVisible: false, accessBox: false};
             window.publicGateDuringSession = false;
+            window.questNavDuringSession = false;
             function sample() {
                 const admin = document.querySelector('#panel-quests-admin');
                 const publicPanel = document.querySelector('#panel-quests.active');
+                const questNav = document.querySelector('#questsNavItem');
+                if (window.esiSessionPending && questNav && getComputedStyle(questNav).display !== 'none') {
+                    window.questNavDuringSession = true;
+                }
                 if (publicPanel && window.esiSessionPending && publicPanel.querySelector('.quest-access, .auth-gate')) {
                     window.publicGateDuringSession = true;
                 }
@@ -896,7 +901,8 @@ class QuestBrowserTests(unittest.TestCase):
         page.locator("#questSearch").wait_for()
         self.assertFalse(page.evaluate("window.publicGateDuringSession"))
         self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-quests")
-        self.assertTrue(page.locator('link[href^="/css/quests.css"]').count())
+        self.assertTrue(page.locator("#questsNavItem").is_visible())
+        self.assertEqual(page.locator("#panel-quests .quest-grid").evaluate("el => getComputedStyle(el).display"), "grid")
         page.wait_for_function("document.querySelector('#panel-quests .quest-card-image')?.naturalWidth === 700")
         self.assertGreaterEqual(page.locator("[data-quest-view=first]").bounding_box()["width"], 265)
         self.assertEqual(page.locator("#panel-quests .panel-header").count(), 0)
@@ -920,10 +926,33 @@ class QuestBrowserTests(unittest.TestCase):
         }"""))
         self.assertEqual(page.locator("#questSummary .bal-cycle-value:visible").count(), 2)
 
+        page.set_viewport_size({"width": 1200, "height": 850})
         session["loggedIn"] = False
+        page.evaluate("document.querySelector('#logoutBtn').click()")
+        page.wait_for_function("!window.state.loggedIn")
+        self.assertTrue(page.locator("#questsNavItem").is_hidden())
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-player")
+        self.assertEqual(page.locator("#panel-quests").inner_html(), "")
+        page.evaluate("window.switchToPanel('quests')")
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-player")
+
+        quest_requests = requests.count("/api/quests/me")
         page.goto("http://quests.test/quests?uncached")
-        page.locator("#questLoginBtn").wait_for()
+        page.wait_for_function("window.esiSessionPending === false")
+        self.assertTrue(page.locator("#questsNavItem").is_hidden())
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-player")
+        self.assertEqual(page.locator("#panel-quests .quest-access, #panel-quests .auth-gate").count(), 0)
+        self.assertFalse(page.evaluate("window.questNavDuringSession"))
         self.assertFalse(page.evaluate("window.publicGateDuringSession"))
+        self.assertEqual(requests.count("/api/quests/me"), quest_requests)
+
+        page.goto("http://quests.test/quests")
+        page.wait_for_function("window.esiSessionPending === false")
+        self.assertTrue(page.locator("#questsNavItem").is_hidden())
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-player")
+        self.assertEqual(page.locator("#panel-quests .quest-access, #panel-quests .auth-gate").count(), 0)
+        self.assertFalse(page.evaluate("window.questNavDuringSession"))
+        self.assertEqual(requests.count("/api/quests/me"), quest_requests)
         self.assertEqual(errors, [])
 
     def load_background(self):
