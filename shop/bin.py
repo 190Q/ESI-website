@@ -72,7 +72,7 @@ def _cooldown_expires_at(purchased_at_iso: str, duration) -> _dt | None:
 
     return None
 
-def check_cooldown(uuid: str, item: dict) -> dict:
+def check_cooldown(uuid: str, item: dict, conn: sqlite3.Connection | None = None) -> dict:
     """Check whether *uuid* is on cooldown for *item*.
 
     Returns ``{"on_cooldown": bool, "cooldown_ends_at": str|None}``.
@@ -80,19 +80,24 @@ def check_cooldown(uuid: str, item: dict) -> dict:
     duration = item.get("cooldown")
     if parse_duration(duration) is None:
         return {"on_cooldown": False, "cooldown_ends_at": None}
-
-    if not os.path.isfile(_SHOP_DB):
+    if conn is None and not os.path.isfile(_SHOP_DB):
         return {"on_cooldown": False, "cooldown_ends_at": None}
 
+    own_connection = conn is None
     try:
-        conn = sqlite3.connect(_SHOP_DB, timeout=5)
+        if own_connection:
+            conn = sqlite3.connect(_SHOP_DB, timeout=5)
         row = conn.execute(
             "SELECT last_purchased_at FROM cooldowns WHERE uuid = ? AND item_id = ?",
             (uuid, item["id"]),
         ).fetchone()
-        conn.close()
     except sqlite3.Error:
+        if not own_connection:
+            raise
         return {"on_cooldown": False, "cooldown_ends_at": None}
+    finally:
+        if own_connection and conn is not None:
+            conn.close()
 
     if not row:
         return {"on_cooldown": False, "cooldown_ends_at": None}
@@ -181,6 +186,29 @@ class PurchaseError(Exception):
         super().__init__(message)
 
 
+def _check_purchase_limits(conn, uuid, count, total, now):
+    from shop.admin import _ensure_user_limits_table
+
+    _ensure_user_limits_table(conn)
+    limits = conn.execute(
+        "SELECT max_ep_per_cycle, max_purchases_per_cycle FROM user_limits WHERE uuid = ?",
+        (uuid,),
+    ).fetchone()
+    if not limits:
+        return
+    cycle_start, _ = _get_cycle_bounds(_get_cycle_id(now))
+    purchased, spent = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(ep_spent), 0) FROM bin_purchases "
+        "WHERE uuid = ? AND status IN ('pending', 'fulfilled') AND purchased_at >= ?",
+        (uuid, cycle_start.isoformat()),
+    ).fetchone()
+    max_ep, max_purchases = limits
+    if max_purchases is not None and purchased + count > max_purchases:
+        raise PurchaseError(f"Purchase limit reached: {purchased}/{max_purchases} purchases this cycle", 403)
+    if max_ep is not None and spent + total > max_ep:
+        raise PurchaseError(f"EP spend limit reached: {spent}/{max_ep} EP this cycle", 403)
+
+
 def _notify_creator_of_sale(
     item: dict,
     buyer_discord_id: str,
@@ -240,39 +268,6 @@ def execute_cart_checkout(
     if not cart_items:
         raise PurchaseError("Cart is empty", 400)
 
-    # Purchase limits check
-    from shop.admin import get_user_limits as _get_limits
-    _limits = _get_limits(mc_uuid)
-    if _limits:
-        _cycle_id = _get_cycle_id(now)
-        _cycle_start, _ = _get_cycle_bounds(_cycle_id)
-        _cycle_start_iso = _cycle_start.isoformat()
-        try:
-            _lconn = sqlite3.connect(_SHOP_DB, timeout=5)
-            _lrow = _lconn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(ep_spent), 0) FROM bin_purchases "
-                "WHERE uuid = ? AND status IN ('pending', 'fulfilled') AND purchased_at >= ?",
-                (mc_uuid, _cycle_start_iso),
-            ).fetchone()
-            _lconn.close()
-            _cycle_purchases = _lrow[0] if _lrow else 0
-            _cycle_ep_spent = _lrow[1] if _lrow else 0
-        except sqlite3.Error:
-            _cycle_purchases = 0
-            _cycle_ep_spent = 0
-        _max_p = _limits.get("max_purchases_per_cycle")
-        _cart_count = len(cart_items)
-        if _max_p is not None and (_cycle_purchases + _cart_count) > _max_p:
-            _remaining = max(0, _max_p - _cycle_purchases)
-            raise PurchaseError(
-                f"Purchase limit reached: {_cycle_purchases}/{_max_p} purchases this cycle "
-                f"({_remaining} remaining, cart has {_cart_count})", 403)
-        _max_ep = _limits.get("max_ep_per_cycle")
-        _cart_ep = sum(int(e.get("quantity", 1)) * int(e.get("price", 0) or 0) for e in cart_items)
-        if _max_ep is not None and (_cycle_ep_spent + _cart_ep) > _max_ep:
-            raise PurchaseError(
-                f"EP spend limit reached: {_cycle_ep_spent}/{_max_ep} EP this cycle", 403)
-
     # check for duplicate item_ids
     seen_ids: set = set()
     for entry in cart_items:
@@ -307,11 +302,13 @@ def execute_cart_checkout(
         if not item.get("active", False):
             raise PurchaseError(f"Item {item_id!r} is currently not available", 400)
 
-        # Resolve variant if specified
+        # A single variant is implicit in the shop UI.
         variant = None
         variants = item.get("variants") or []
+        if len(variants) == 1 and variant_index is None:
+            variant_index = 0
         if variant_index is not None:
-            if not isinstance(variants, list) or variant_index < 0 or variant_index >= len(variants):
+            if not isinstance(variants, list) or not isinstance(variant_index, int) or isinstance(variant_index, bool) or variant_index < 0 or variant_index >= len(variants):
                 raise PurchaseError(f"Item {item_id!r}: invalid variant_index {variant_index}", 400)
             variant = variants[variant_index]
             if not variant.get("active", True):
@@ -357,21 +354,14 @@ def execute_cart_checkout(
                     f"Item {item_id!r}: quantity {qty} exceeds max_quantity {max_q}", 400
                 )
 
-        # cooldown check (use variant cooldown if present)
         eff_cooldown_item = dict(item)
         if variant and variant.get("cooldown") is not None:
             eff_cooldown_item["cooldown"] = variant["cooldown"]
-        cd = check_cooldown(mc_uuid, eff_cooldown_item)
-        if cd["on_cooldown"]:
-            raise PurchaseError(
-                f"Item {item_id!r}: you are on cooldown until {cd['cooldown_ends_at']}",
-                409,
-            )
 
         # EP spend order (use variant if present)
         spend_order = effective.get("spend_order", "clean_first")
         accepts_dirty = effective.get("accepts_dirty_ep", False)
-        if not accepts_dirty and spend_order not in ("clean_only", "clean_first"):
+        if not accepts_dirty:
             spend_order = "clean_only"
 
         lines.append({
@@ -383,21 +373,41 @@ def execute_cart_checkout(
             "spend_order": spend_order,
             "ack_clean": ack_clean,
             "ack_dirty": ack_dirty,
+            "has_ack": bool(ack),
             "variant_index": variant_index,
             "variant": variant,
+            "cooldown_item": eff_cooldown_item,
         })
 
     if not os.path.isfile(_SHOP_DB):
         raise PurchaseError("Shop database unavailable", 503)
 
-    conn = sqlite3.connect(_SHOP_DB, timeout=10)
+    multi_variants = any(
+        ln["variant"] is not None and len(ln["item"].get("variants") or []) > 1
+        for ln in lines
+    )
+    json_lock = None
+    if multi_variants:
+        from shop.admin import _json_write_lock
+        json_lock = _json_write_lock
+        json_lock.acquire()
+    conn = None
     results = []
     try:
+        conn = sqlite3.connect(_SHOP_DB, timeout=10)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         _ensure_quantity_column(conn)
         _ensure_variant_name_column(conn)
         conn.execute("BEGIN IMMEDIATE")
+
+        _check_purchase_limits(conn, mc_uuid, len(lines), sum(ln["line_total"] for ln in lines), now)
+        for ln in lines:
+            cd = check_cooldown(mc_uuid, ln["cooldown_item"], conn)
+            if cd["on_cooldown"]:
+                raise PurchaseError(
+                    f"Item {ln['item_id']!r}: you are on cooldown until {cd['cooldown_ends_at']}", 409,
+                )
 
         # EP balance check (inside write lock to prevent TOCTOU double-spend)
         _bal = fetch_ep_balance(mc_uuid)
@@ -430,7 +440,7 @@ def execute_cart_checkout(
         # anti-tamper: verify summed acknowledged spend
         total_ack_clean = sum(ln["ack_clean"] for ln in lines)
         total_ack_dirty = sum(ln["ack_dirty"] for ln in lines)
-        if (total_ack_clean or total_ack_dirty) and (
+        if any(ln["has_ack"] for ln in lines) and (
             total_ack_clean != server_clean or total_ack_dirty != server_dirty
         ):
             conn.rollback()
@@ -442,13 +452,28 @@ def execute_cart_checkout(
 
         # stock check for all items (atomic, inside the write lock)
         live_stocks: dict = {}  # item_id -> live_stock (None if unlimited)
+        json_items = None
+        if multi_variants:
+            from shop.items import _load_json
+            json_items = _load_json()
         for ln in lines:
             item_id = ln["item_id"]
             vi = ln["variant_index"]
             variant = ln["variant"]
 
-            if variant is not None:
-                # For variant purchases, check variant-level stock from JSON
+            if variant is not None and len(ln["item"].get("variants") or []) > 1:
+                current_item = next((it for it in json_items if it.get("id") == item_id), None)
+                current_variants = current_item.get("variants") if current_item else None
+                if not isinstance(current_variants, list) or vi >= len(current_variants):
+                    raise PurchaseError(f"Item {item_id!r} has changed; refresh the shop", 409)
+                current_variant = current_variants[vi]
+                if not isinstance(current_variant, dict) or any(
+                    current_variant.get(key) != variant.get(key)
+                    for key in set(current_variant) | set(variant) if key != "stock"
+                ):
+                    raise PurchaseError(f"Item {item_id!r} has changed; refresh the shop", 409)
+                ln["item"] = {**ln["item"], "variants": current_variants}
+                ln["variant"] = variant = current_variant
                 v_stock = variant.get("stock")
                 if v_stock is not None:
                     if v_stock < ln["qty"]:
@@ -477,7 +502,7 @@ def execute_cart_checkout(
                     live_stocks[item_id] = None
 
 
-        # Collect variant stock decrements to apply to JSON after DB commit
+        # Collect variant stock decrements to apply before DB commit
         _variant_json_updates = []  # [(item_id, variant_index, new_variant_stock)]
 
         for ln in lines:
@@ -491,7 +516,7 @@ def execute_cart_checkout(
 
             # stock decrement
             live_stock = live_stocks[item_id]
-            if variant is not None and live_stock is not None:
+            if variant is not None and len(item.get("variants") or []) > 1 and live_stock is not None:
                 # Variant purchase: decrement variant stock in JSON, recompute top-level
                 new_v_stock = live_stock - qty
                 _variant_json_updates.append((item_id, vi, new_v_stock))
@@ -566,44 +591,28 @@ def execute_cart_checkout(
                 "purchased_at":     now_iso,
             })
 
+        if _variant_json_updates:
+            from config import _SHOP_ITEMS_JSON
+            from shop.admin import _atomic_write_json
+            for update_id, update_vi, new_stock in _variant_json_updates:
+                json_item = next(it for it in json_items if it.get("id") == update_id)
+                json_item["variants"][update_vi]["stock"] = new_stock
+                stocks = [v.get("stock") for v in json_item["variants"]]
+                json_item["stock"] = None if any(s is None for s in stocks) else sum(stocks)
+            _atomic_write_json(_SHOP_ITEMS_JSON, json_items)
         conn.commit()
-    except PurchaseError:
-        raise
-    except InsufficientFunds:
+    except (PurchaseError, InsufficientFunds):
         raise
     except Exception as exc:
-        conn.rollback()
+        if conn is not None:
+            conn.rollback()
         print(f"[SHOP] Cart transaction failed: {exc}", file=sys.stderr)
         raise PurchaseError("Internal error processing cart", 500)
     finally:
-        conn.close()
-
-    # Apply variant stock decrements to JSON (best-effort, DB is authority)
-    if _variant_json_updates:
-        try:
-            from shop.admin import _json_write_lock, _atomic_write_json
-            from shop.items import _load_json
-            from config import _SHOP_ITEMS_JSON
-            with _json_write_lock:
-                _json_items = _load_json()
-                for _upd_item_id, _upd_vi, _upd_new_stock in _variant_json_updates:
-                    for _ji, _jit in enumerate(_json_items):
-                        if _jit.get("id") == _upd_item_id:
-                            _jvars = _jit.get("variants")
-                            if isinstance(_jvars, list) and _upd_vi < len(_jvars):
-                                _json_items[_ji] = dict(_jit)
-                                _json_items[_ji]["variants"] = [dict(v) for v in _jvars]
-                                _json_items[_ji]["variants"][_upd_vi]["stock"] = _upd_new_stock
-                                # Recompute top-level stock
-                                _all_stocks = [v.get("stock") for v in _json_items[_ji]["variants"]]
-                                if any(s is None for s in _all_stocks):
-                                    _json_items[_ji]["stock"] = None
-                                else:
-                                    _json_items[_ji]["stock"] = sum(_all_stocks)
-                            break
-                _atomic_write_json(_SHOP_ITEMS_JSON, _json_items)
-        except Exception:
-            pass  # best-effort; DB override is the authority
+        if conn is not None:
+            conn.close()
+        if json_lock is not None:
+            json_lock.release()
 
     _reload_items()
 
@@ -621,8 +630,8 @@ def execute_bin_purchase(
     discord_id: str,
     user_roles: list,
     item_id: str,
-    acknowledged_clean: int = 0,
-    acknowledged_dirty: int = 0,
+    acknowledged_clean: int | None = None,
+    acknowledged_dirty: int | None = None,
 ) -> dict:
     """Validate and execute a bin purchase. Returns the purchase record.
 
@@ -652,6 +661,19 @@ def execute_bin_purchase(
         raise PurchaseError("Item is not a bin item", 400)
     if not item.get("active", False):
         raise PurchaseError("Item is currently not available", 400)
+    variants = item.get("variants") or []
+    if len(variants) > 1:
+        raise PurchaseError("Items with multiple variants must be purchased through cart checkout", 400)
+    if variants:
+        return execute_cart_checkout(discord_id, user_roles, [{
+            "item_id": item_id,
+            "quantity": 1,
+            "variant_index": 0,
+            "acknowledged_spend": (
+                {"clean_ep": acknowledged_clean or 0, "dirty_ep": acknowledged_dirty or 0}
+                if acknowledged_clean is not None or acknowledged_dirty is not None else None
+            ),
+        }])[0]
 
     price = item.get("price")
     # Only reject missing, boolean, or negative prices.
@@ -661,46 +683,9 @@ def execute_bin_purchase(
         raise PurchaseError("Item has a non-integer price; contact an admin", 400)
     price = int(price)
 
-    # Purchase limits check
-    from shop.admin import get_user_limits as _get_limits
-    _limits = _get_limits(mc_uuid)
-    if _limits:
-        _cycle_id = _get_cycle_id(now)
-        _cycle_start, _ = _get_cycle_bounds(_cycle_id)
-        _cycle_start_iso = _cycle_start.isoformat()
-        try:
-            _lconn = sqlite3.connect(_SHOP_DB, timeout=5)
-            _lrow = _lconn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(ep_spent), 0) FROM bin_purchases "
-                "WHERE uuid = ? AND status IN ('pending', 'fulfilled') AND purchased_at >= ?",
-                (mc_uuid, _cycle_start_iso),
-            ).fetchone()
-            _lconn.close()
-            _cycle_purchases = _lrow[0] if _lrow else 0
-            _cycle_ep_spent = _lrow[1] if _lrow else 0
-        except sqlite3.Error:
-            _cycle_purchases = 0
-            _cycle_ep_spent = 0
-        _max_p = _limits.get("max_purchases_per_cycle")
-        if _max_p is not None and _cycle_purchases >= _max_p:
-            raise PurchaseError(
-                f"Purchase limit reached: {_cycle_purchases}/{_max_p} purchases this cycle", 403)
-        _max_ep = _limits.get("max_ep_per_cycle")
-        if _max_ep is not None and (_cycle_ep_spent + price) > _max_ep:
-            raise PurchaseError(
-                f"EP spend limit reached: {_cycle_ep_spent}/{_max_ep} EP this cycle", 403)
-
-    # cooldown check
-    cd = check_cooldown(mc_uuid, item)
-    if cd["on_cooldown"]:
-        raise PurchaseError(
-            f"You are on cooldown for this item until {cd['cooldown_ends_at']}",
-            409,
-        )
-
     # dirty EP eligibility
     spend_order = item.get("spend_order", "clean_first")
-    if not item.get("accepts_dirty_ep", False) and spend_order not in ("clean_only", "clean_first"):
+    if not item.get("accepts_dirty_ep", False):
         spend_order = "clean_only"
 
     # stock check + decrement (atomic in a single transaction)
@@ -717,14 +702,19 @@ def execute_bin_purchase(
         # BEGIN IMMEDIATE gives us a write-lock immediately
         conn.execute("BEGIN IMMEDIATE")
 
+        _check_purchase_limits(conn, mc_uuid, 1, price, now)
+        cd = check_cooldown(mc_uuid, item, conn)
+        if cd["on_cooldown"]:
+            raise PurchaseError(f"You are on cooldown for this item until {cd['cooldown_ends_at']}", 409)
+
         # EP spend split (inside write lock to prevent TOCTOU double-spend)
         split = resolve_spend(mc_uuid, price, spend_order)
         server_clean = split["clean_to_spend"]
         server_dirty = split["dirty_to_spend"]
 
         # anti-tamper: if client sent an acknowledged split, verify it matches
-        if (acknowledged_clean or acknowledged_dirty) and (
-            acknowledged_clean != server_clean or acknowledged_dirty != server_dirty
+        if (acknowledged_clean is not None or acknowledged_dirty is not None) and (
+            (acknowledged_clean or 0) != server_clean or (acknowledged_dirty or 0) != server_dirty
         ):
             conn.rollback()
             raise PurchaseError(
@@ -790,7 +780,7 @@ def execute_bin_purchase(
             )
 
         conn.commit()
-    except PurchaseError:
+    except (PurchaseError, InsufficientFunds):
         raise
     except Exception as exc:
         conn.rollback()

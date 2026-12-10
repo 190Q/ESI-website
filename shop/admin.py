@@ -2447,10 +2447,11 @@ def _get_banned_uuids() -> set:
     except sqlite3.Error:
         return set()
 
-def is_shop_banned(uuid: str) -> bool:
+def is_shop_banned(uuid: str, *, fail_closed: bool = False) -> bool:
     """Check if a player UUID is currently banned from the shop."""
     if not uuid or not os.path.isfile(_SHOP_DB):
-        return False
+        return fail_closed
+    conn = None
     try:
         conn = sqlite3.connect(_SHOP_DB, timeout=5)
         conn.execute("PRAGMA journal_mode=WAL")
@@ -2459,10 +2460,12 @@ def is_shop_banned(uuid: str) -> bool:
             "SELECT 1 FROM shop_bans WHERE uuid = ? AND unbanned_at IS NULL",
             (uuid,),
         ).fetchone()
-        conn.close()
         return row is not None
     except sqlite3.Error:
-        return False
+        return fail_closed
+    finally:
+        if conn is not None:
+            conn.close()
 
 def admin_ban_user(uuid: str, reason: str, actor: str) -> dict:
     """Ban a user from the shop. Sends a DM card notification."""

@@ -32,13 +32,15 @@ def submit_donation(discord_id: str, le_amount: int) -> dict:
     if not os.path.isfile(_SHOP_DB):
         raise PurchaseError("Shop database unavailable", 503)
 
-    # per-cycle cap check
-    if _DONATION_MAX_EP_PER_CYCLE is not None:
-        current_cycle = _get_cycle_id(now)
-        cycle_start, cycle_end = _get_cycle_bounds(current_cycle)
-
-        try:
-            conn = sqlite3.connect(_SHOP_DB, timeout=5)
+    ticket_id = str(_uuid_mod.uuid4())
+    conn = None
+    try:
+        conn = sqlite3.connect(_SHOP_DB, timeout=10)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("BEGIN IMMEDIATE")
+        if _DONATION_MAX_EP_PER_CYCLE is not None:
+            current_cycle = _get_cycle_id(now)
+            cycle_start, cycle_end = _get_cycle_bounds(current_cycle)
             row = conn.execute(
                 "SELECT COALESCE(SUM(dirty_ep_to_grant), 0) "
                 "FROM donation_tickets "
@@ -46,46 +48,27 @@ def submit_donation(discord_id: str, le_amount: int) -> dict:
                 "  AND submitted_at >= ? AND submitted_at < ?",
                 (mc_uuid, cycle_start.isoformat(), cycle_end.isoformat()),
             ).fetchone()
-            conn.close()
             already_this_cycle = int(row[0]) if row else 0
-        except sqlite3.Error as exc:
-            print(f"[DONATE] Failed to check cycle cap: {exc}", file=sys.stderr)
-            already_this_cycle = 0
+            if already_this_cycle + dirty_ep > _DONATION_MAX_EP_PER_CYCLE:
+                remaining = max(0, _DONATION_MAX_EP_PER_CYCLE - already_this_cycle)
+                remaining_le = remaining // _DONATION_LE_TO_EP_RATE
+                raise PurchaseError(
+                    f"Donation would exceed the cycle cap of {_DONATION_MAX_EP_PER_CYCLE} dirty EP. "
+                    f"You can still donate up to {remaining_le} LE ({remaining} EP) this cycle.",
+                    409,
+                )
 
-        if already_this_cycle + dirty_ep > _DONATION_MAX_EP_PER_CYCLE:
-            remaining = max(0, _DONATION_MAX_EP_PER_CYCLE - already_this_cycle)
-            remaining_le = remaining // _DONATION_LE_TO_EP_RATE
-            raise PurchaseError(
-                f"Donation would exceed the cycle cap of {_DONATION_MAX_EP_PER_CYCLE} dirty EP. "
-                f"You can still donate up to {remaining_le} LE ({remaining} EP) this cycle.",
-                409,
-            )
-
-    # only one pending donation at a time
-    try:
-        conn = sqlite3.connect(_SHOP_DB, timeout=5)
         pending = conn.execute(
             "SELECT 1 FROM donation_tickets "
             "WHERE uuid = ? AND status = 'pending' LIMIT 1",
             (mc_uuid,),
         ).fetchone()
-        conn.close()
         if pending:
             raise PurchaseError(
                 "You already have a pending donation. Wait for it to be "
                 "confirmed or rejected before submitting another.",
                 409,
             )
-    except PurchaseError:
-        raise
-    except sqlite3.Error as exc:
-        print(f"[DONATE] Pending check failed: {exc}", file=sys.stderr)
-
-    # insert ticket
-    ticket_id = str(_uuid_mod.uuid4())
-    try:
-        conn = sqlite3.connect(_SHOP_DB, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             "INSERT INTO donation_tickets "
             "(ticket_id, uuid, username, le_amount, dirty_ep_to_grant, "
@@ -94,10 +77,12 @@ def submit_donation(discord_id: str, le_amount: int) -> dict:
             (ticket_id, mc_uuid, mc_username or "", le_amount, dirty_ep, now_iso),
         )
         conn.commit()
-        conn.close()
     except sqlite3.Error as exc:
-        print(f"[DONATE] Insert failed: {exc}", file=sys.stderr)
+        print(f"[DONATE] Transaction failed: {exc}", file=sys.stderr)
         raise PurchaseError("Failed to create donation ticket", 500)
+    finally:
+        if conn is not None:
+            conn.close()
 
     return {
         "ticket_id":        ticket_id,

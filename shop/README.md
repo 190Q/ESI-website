@@ -14,6 +14,7 @@ Guild shop system for the ESI website. Members spend EP (Experience Points) earn
 | `cart.py` | Server-side cart persistence per user |
 | `donate.py` | LE-to-EP donation tickets (pending until admin confirms) |
 | `orders.py` | Order history queries |
+| `api_keys.py` | Manually issued, Discord-bound shop API keys and request limits |
 | `admin.py` | Admin operations — item CRUD, stock/active overrides, queue fulfillment, auction management, bid removal, logs |
 | `leaderboard.py` | Cycle leaderboard persistence — lazily caches per-cycle positions from `esi_points.db` into `shop.db` for top-N visibility |
 | `death_tax.py` | Death tax — 14 days after leaving, wipe EP + shop state and record the player in `cemetery.db` |
@@ -34,6 +35,8 @@ Guild shop system for the ESI website. Members spend EP (Experience Points) earn
 - `shop_admin_log` — audit trail
 
 **`esi_points.db`** (read-only from this app) — earned EP per cycle, owned by ESI-Bot.
+
+**`shop_api_keys.db`** — hashed API keys, issuance metadata and shared request counters.
 
 **`cemetery.db`** — permanent record of players whose EP was cleared by the death tax (`cemetery` table).
 
@@ -93,7 +96,79 @@ Test cards: `python test_dm_cards.py --help`
 
 ## API endpoints
 
+### Manually issued API keys
+
+Shop API keys allow a script to act as one linked Discord member without Discord OAuth. Keys are issued only by an operator on the server. They do not grant access to shop administration, Creator Studio, or other authenticated website routes. The key uses the member's current Discord roles and the same ordinary-shop visibility, membership, ban, maintenance, purchase, balance and cooldown checks as the website. Even if the account is an administrator, the key cannot access administrator-only catalogue visibility or actions. Discord membership is checked on every request; if Discord is unavailable, requests fail closed.
+
+Generate a key into a **new file inside a private directory**, then deliver it to the intended member over a secure channel. The secret is never printed by the CLI and cannot be retrieved again from the database. On Unix the file is owner-only; on Windows the CLI removes inherited permissions and grants the current user access. Check the directory's access controls as well, and securely remove the delivery copy when no longer needed. Never put a key in a URL, command history, source control, logs or an automated test.
+
+```bash
+python3 scripts/shop_api_keys.py create 123456789012345678 --output /home/esi/private/member.key --label "renewal script" --days 365
+python3 scripts/shop_api_keys.py list
+python3 scripts/shop_api_keys.py suspend KEY_ID --minutes 1440
+python3 scripts/shop_api_keys.py resume KEY_ID
+python3 scripts/shop_api_keys.py expiry KEY_ID --days 90
+python3 scripts/shop_api_keys.py limit KEY_ID --rate 5
+python3 scripts/shop_api_keys.py limit KEY_ID --default
+python3 scripts/shop_api_keys.py limits --default-rate 20 --global-rate 300
+python3 scripts/shop_api_keys.py revoke KEY_ID
+python3 scripts/shop_api_keys.py remove KEY_ID
+```
+
+`KEY_ID` is the non-secret identifier shown by `create` and `list`, not the key itself. Revocation is permanent but retains metadata; `remove` deletes the record. Issue a new key if it is lost or exposed. Keys expire after 365 days by default; `expiry` sets a new expiry relative to now. Rates are requests per minute: keys use the default unless individually overridden, and all valid keys also share the global limit. The defaults are 20 per key and 300 globally; permitted CLI values are 1–2,000. Additional gateway caps of 60 attempts per IP and 600 attempts in total per minute apply before authentication, as do the existing per-route limits. A `429` response has a `Retry-After` header. Fixed-minute counters may permit bursts across a minute boundary. Gateway attempt caps are per process and reset when it restarts; key and global counters are shared through SQLite.
+
+In production, the gateway must be behind a trusted HTTPS-terminating nginx or Cloudflare proxy, and the routes service must remain bound to loopback. Configure nginx to overwrite incoming `X-Forwarded-For` and `X-Forwarded-Proto` with trustworthy values; do not expose the gateway directly to the internet. Block plain HTTP at the edge rather than redirecting requests carrying credentials. The gateway rejects key requests unless they come through a trusted HTTPS proxy (local loopback HTTP is allowed only in development). Ensure reverse proxies and monitoring do not log `Authorization` headers, bodies, or secrets. Keep CDN/WAF and upstream network protections enabled: application rate limits cannot prevent volumetric DDoS attacks.
+
+Send the key in `Authorization: Bearer <key>` over HTTPS. The following example reads it from a protected file without putting it in command-line arguments. Set `ESI_SHOP_BASE_URL` to the HTTPS site origin and `ESI_SHOP_KEY_FILE` to the private key file before running it:
+
+```python
+import os
+from pathlib import Path
+
+import requests
+
+base = os.environ["ESI_SHOP_BASE_URL"].rstrip("/")
+if not base.startswith("https://"):
+    raise ValueError("HTTPS is required")
+key = Path(os.environ["ESI_SHOP_KEY_FILE"]).read_text(encoding="ascii").strip()
+client = requests.Session()
+client.headers["Authorization"] = f"Bearer {key}"
+
+response = client.get(f"{base}/api/shop/bin", timeout=15)
+response.raise_for_status()
+print(response.json())
+
+response = client.get(f"{base}/api/shop/auctions", timeout=15)
+response.raise_for_status()
+print(response.json())
+```
+
+To purchase, `POST /api/shop/bin/purchase` with `{"item_id": "ITEM_ID"}`, or use `POST /api/shop/bin/cart/checkout` with `{"items": [{"item_id": "ITEM_ID", "quantity": 1, "variant_index": 0}]}` for a specific variant. `variant_index` is required for items with multiple variants; a single variant is selected automatically. Optional `acknowledged_spend` values (`clean_ep` and `dirty_ep`) let a script reject a changed server-computed spend. Purchases can succeed even if a connection times out before the response arrives: inspect `/api/shop/orders` before retrying rather than blindly submitting another purchase.
+
+Multi-variant stock is stored in the catalogue separately from purchase records. Run one routes process (it may use threads): the lock coordinating checkout with catalogue edits is process-local. A crash between writing the catalogue and committing the database can conservatively reduce stock without creating an order; an operator should reconcile stock if this happens. Existing refund and rejection handling restores total stock, not individual variant stock, so those variants must be restocked manually.
+
+For example, after creating `client` and `base` as above, set `ESI_SHOP_ITEM_ID`, `ESI_SHOP_EXPECT_CLEAN` and `ESI_SHOP_EXPECT_DIRTY` to the chosen item and expected EP split. Set `ESI_SHOP_VARIANT_INDEX` only if selecting a variant:
+
+```python
+line = {
+    "item_id": os.environ["ESI_SHOP_ITEM_ID"],
+    "quantity": 1,
+    "acknowledged_spend": {
+        "clean_ep": int(os.environ["ESI_SHOP_EXPECT_CLEAN"]),
+        "dirty_ep": int(os.environ["ESI_SHOP_EXPECT_DIRTY"]),
+    },
+}
+if "ESI_SHOP_VARIANT_INDEX" in os.environ:
+    line["variant_index"] = int(os.environ["ESI_SHOP_VARIANT_INDEX"])
+response = client.post(f"{base}/api/shop/bin/cart/checkout", json={"items": [line]}, timeout=15)
+response.raise_for_status()
+print(response.json())
+```
+
+The key also permits the ordinary cart, auction bid, donation, refund-request, order-history, balance and shop-state endpoints listed below. It cannot be used to sign in, create keys or manage anything. Key metadata, but never the secret or its hash, is included in the existing GDPR export; deletion removes the user's keys.
+
 ### User endpoints (guild members)
+- `GET /api/shop/state` — shop state and access flags
 - `GET /api/shop/bin` — item listing with balance and cooldowns
 - `POST /api/shop/bin/purchase` — single item purchase
 - `POST /api/shop/bin/cart/checkout` — multi-item cart checkout
@@ -103,7 +178,9 @@ Test cards: `python test_dm_cards.py --help`
 - `POST /api/shop/donate` — submit LE donation
 - `GET /api/shop/donations` — donation history
 - `GET /api/shop/orders` — full order history
+- `POST /api/shop/orders/refund` — request a refund
 - `GET /api/me/ep-balance` — EP balance breakdown
+- `GET /api/me/shop-stats` — personal shop activity summary
 
 ### Admin endpoints (Chief+ / Parliament+)
 - `GET /api/admin/shop/items` — full catalogue

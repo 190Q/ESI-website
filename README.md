@@ -313,6 +313,7 @@ ESI-website/
 ### Notable packages
 
 - **`shop/`** — the EP economy: catalogue, purchases, auctions, donations, carts, refunds, the Creator Studio, the death tax, and Knight bonuses. See `shop/README.md` for the full architecture and EP-balance model.
+- **Manually issued shop API keys** — Discord-bound keys for ordinary shop actions, managed with `scripts/shop_api_keys.py`. See `shop/README.md` for issuance, security requirements and client examples.
 - **`guild_info/`** — manages the guild's Discord forum posts through an approval queue. `forum.py` splits long bodies across multiple Discord messages and rewrites mention tokens; `admin.py` orchestrates create/edit/delete requests; `db.py` stores pending requests and the audit log.
 - **`events/`** — any `*.py` file dropped here is auto-imported at startup and may register `leaderboard_row_hooks` / `ep_balance_hooks` to add temporary bonuses (see `events/raid_event.py`). Each module can be switched off from `data/event_toggles.json` (`{"raid_event": {"enabled": false}}`, missing means enabled) or with `scripts/events_toggle.py`; a reload is needed after a change.
 - **`wynnpiece/`** — a self-contained, obfuscated puzzle/lore mini-site for a limited-time guild event, with its own Flask blueprint, progression state, and build tooling.
@@ -326,6 +327,7 @@ The dashboard keeps its own state locally and reads the bot's historical data re
 **Owned by this app**
 - `user_data.db` — sessions, remember-me tokens, GDPR restriction records.
 - `data/databases/shop.db` — shop state (purchases, auctions, bids, EP reservations, carts, donations, overrides, creator data, death-tax queue, settings, audit log).
+- `data/databases/shop_api_keys.db` — hashed shop API keys, lifecycle metadata and rate-limit counters.
 - `data/databases/cemetery.db` — players whose EP was wiped by the death tax.
 - `data/databases/analytics.db` — request/event/error analytics.
 - `data/databases/guild_info.db` — forum edit requests + audit log.

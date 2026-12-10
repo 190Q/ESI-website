@@ -81,23 +81,22 @@ def request_refund(discord_id: str, purchase_id: str, reason: str) -> dict:
         return {"error": "Reason is required"}
     if not os.path.isfile(_SHOP_DB):
         return {"error": "Shop database unavailable"}
+    conn = None
     try:
         conn = sqlite3.connect(_SHOP_DB, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("BEGIN IMMEDIATE")
         # Verify ownership and status
         row = conn.execute(
             "SELECT status, uuid FROM bin_purchases WHERE purchase_id = ?",
             (purchase_id,),
         ).fetchone()
         if not row:
-            conn.close()
             return {"error": "Purchase not found"}
         if row["uuid"] != mc_uuid:
-            conn.close()
             return {"error": "This purchase does not belong to you"}
         if row["status"] != "fulfilled":
-            conn.close()
             return {"error": "Only fulfilled purchases can be refunded (current: " + row["status"] + ")"}
         # Check no existing pending refund for this user
         existing = conn.execute(
@@ -105,14 +104,15 @@ def request_refund(discord_id: str, purchase_id: str, reason: str) -> dict:
             (mc_uuid,),
         ).fetchone()
         if existing:
-            conn.close()
             return {"error": "You already have a pending refund request"}
         conn.execute(
             "UPDATE bin_purchases SET status = 'refund_pending', chief_note = ? WHERE purchase_id = ?",
             (reason, purchase_id),
         )
         conn.commit()
-        conn.close()
     except sqlite3.Error as exc:
         return {"error": f"Database error: {exc}"}
+    finally:
+        if conn is not None:
+            conn.close()
     return {"ok": True, "purchase_id": purchase_id}

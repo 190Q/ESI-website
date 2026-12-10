@@ -66,6 +66,7 @@ from shop.state import (
     set_shop_admin_maintenance_settings as _shop_set_admin_maintenance_settings,
     claim_due_maintenance_eta_notification as _shop_claim_due_maintenance_eta_notification,
 )
+from shop import api_keys as _shop_api_keys
 from guild_info import admin as _gi_admin
 from quests import (
     ensure_quests_db as _ensure_quests_db,
@@ -147,6 +148,9 @@ def _set_security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if g.get("shop_key_request"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers.add("Vary", "Authorization")
     return response
 
 try:
@@ -694,6 +698,8 @@ def _verify_gateway_secret():
 
 @app.before_request
 def _before():
+    if _shop_api_keys.is_key_request(request.path, request.headers.get("Authorization")):
+        return
     session.permanent = True
     # idle timeout: if the session hasn't been touched in _SESSION_IDLE_TIMEOUT,
     # invalidate it so the user has to log in again.
@@ -702,6 +708,64 @@ def _before():
     if last and now - last > _SESSION_IDLE_TIMEOUT and session.get("user"):
         session.clear()
     session["_last_active"] = now
+
+
+@app.before_request
+def _authenticate_shop_api_key():
+    authorization = request.headers.get("Authorization") or ""
+    if not _shop_api_keys.is_key_request(request.path, authorization):
+        return None
+    g.shop_key_request = True
+    if (request.method, request.path) not in _shop_api_keys.SHOP_KEY_ROUTES:
+        return jsonify({"error": "API key not permitted for this operation"}), 403
+    request.max_content_length = 16384
+    if request.content_length is not None and request.content_length > 16384:
+        return jsonify({"error": "Request body too large"}), 413
+    token = authorization.partition(" ")[2].strip()
+    try:
+        discord_id, retry = _shop_api_keys.authenticate(token)
+    except _sqlite3.Error:
+        return jsonify({"error": "API key service unavailable"}), 503
+    if retry:
+        response = jsonify({"error": "Rate limit exceeded", "retry_after": retry})
+        response.status_code = 429
+        response.headers["Retry-After"] = str(retry)
+        return response
+    if not discord_id:
+        return jsonify({"error": "Invalid or unavailable API key"}), 401
+    if not DISCORD_TOKEN or not DISCORD_GUILD_ID:
+        return jsonify({"error": "Unable to verify Discord membership"}), 503
+    try:
+        response = requests.get(
+            f"{DISCORD_API}/guilds/{DISCORD_GUILD_ID}/members/{discord_id}",
+            headers={"Authorization": f"Bot {DISCORD_TOKEN}"},
+            timeout=5,
+        )
+        if response.status_code == 404:
+            return jsonify({"error": "Shop is only available to guild members"}), 403
+        if not response.ok:
+            return jsonify({"error": "Unable to verify Discord membership"}), 503
+        member = response.json()
+        roles = member.get("roles")
+        identity = member.get("user") or {}
+        if (
+            not isinstance(roles, list)
+            or any(not isinstance(role, str) for role in roles)
+            or not isinstance(identity, dict)
+            or (identity.get("id") and identity["id"] != discord_id)
+        ):
+            return jsonify({"error": "Unable to verify Discord membership"}), 503
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return jsonify({"error": "Unable to verify Discord membership"}), 503
+    if not is_guild_member(roles):
+        return jsonify({"error": "Shop is only available to guild members"}), 403
+    g.shop_api_user = {
+        "id": discord_id,
+        "username": identity.get("username") or "",
+        "nick": member.get("nick"),
+        "roles": roles,
+    }
+    return None
 
 
 # compute inline-script hashes from index.html so CSP survives frontend rebuilds
@@ -2032,17 +2096,26 @@ def _is_owner_user(user: dict | None) -> bool:
     tag = (f"{username}#{discriminator}".lower()) if username and discriminator else ""
     return owner_l in {username, nick, tag}
 
+def _shop_user_is_banned(mc_uuid):
+    if g.get("shop_api_user"):
+        return is_shop_banned(mc_uuid, fail_closed=True)
+    return is_shop_banned(mc_uuid)
+
+
 def _require_guild_member(require_shop_enabled: bool = True):
-    user, err = _require_login()
+    user = g.get("shop_api_user")
+    err = None
+    if user is None:
+        user, err = _require_login()
     if err:
         return None, err
     if not is_guild_member(user.get("roles") or []):
         return None, (jsonify({"error": "Shop is only available to guild members"}), 403)
     # Check shop ban (admins bypass)
     user_roles = set(user.get("roles") or [])
-    if not (user_roles & _SHOP_ADMIN) and not _is_owner_user(user):
+    if g.get("shop_api_user") or (not (user_roles & _SHOP_ADMIN) and not _is_owner_user(user)):
         mc_uuid, _ = resolve_uuid_for_user(user.get("id", ""))
-        if mc_uuid and is_shop_banned(mc_uuid):
+        if mc_uuid and _shop_user_is_banned(mc_uuid):
             return None, (jsonify({"error": "You have been banned from the shop"}), 403)
     if require_shop_enabled and not _is_shop_enabled():
         return None, _shop_disabled_response()
@@ -2055,17 +2128,17 @@ def _shop_viewer_context():
     Shop catalogue is visible to everyone. Interaction (cart, orders, buy,
     bid, donate) still requires a logged-in guild member who is not banned.
     """
-    user = session.get("user")
+    user = g.get("shop_api_user") or session.get("user")
     logged_in = bool(user)
     roles = (user or {}).get("roles") or []
     member = bool(user and is_guild_member(roles))
     banned = False
     admin_banned_flag = False
-    if user and not _is_owner_user(user):
+    if user and (g.get("shop_api_user") or not _is_owner_user(user)):
         role_set = set(roles)
-        if member and not (role_set & _SHOP_ADMIN):
+        if member and (g.get("shop_api_user") or not (role_set & _SHOP_ADMIN)):
             mc_uuid, _ = resolve_uuid_for_user(user.get("id", ""))
-            if mc_uuid and is_shop_banned(mc_uuid):
+            if mc_uuid and _shop_user_is_banned(mc_uuid):
                 banned = True
         if (role_set & _SHOP_ADMIN) and is_admin_banned(user.get("id")):
             admin_banned_flag = True
@@ -2080,7 +2153,7 @@ def _shop_viewer_context():
         "roles": roles if member else [],
         "discord_id": (user or {}).get("id", "") if logged_in else "",
         "is_shop_admin": bool(
-            member and (
+            not g.get("shop_api_user") and member and (
                 (set(roles) & _SHOP_ADMIN) or _is_owner_user(user)
             )
         ),
@@ -2297,18 +2370,29 @@ def shop_bin_cart_checkout():
     for entry in items_raw:
         if not isinstance(entry, dict):
             return jsonify({"error": "Each cart entry must be an object"}), 400
-        item_id = (entry.get("item_id") or "").strip()
+        raw_item_id = entry.get("item_id")
+        item_id = raw_item_id.strip() if isinstance(raw_item_id, str) else ""
         if not item_id:
             return jsonify({"error": "Each cart entry must have item_id"}), 400
         try:
             qty = int(entry.get("quantity", 1))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return jsonify({"error": f"quantity must be an integer for item {item_id!r}"}), 400
         if qty < 1:
             return jsonify({"error": f"quantity must be >= 1 for item {item_id!r}"}), 400
         ack = entry.get("acknowledged_spend") or {}
+        if not isinstance(ack, dict):
+            return jsonify({"error": "acknowledged_spend must be an object"}), 400
+        try:
+            if ack:
+                ack = {"clean_ep": int(ack.get("clean_ep", 0)), "dirty_ep": int(ack.get("dirty_ep", 0))}
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({"error": "acknowledged_spend values must be integers"}), 400
         vi_raw = entry.get("variant_index")
-        vi = int(vi_raw) if vi_raw is not None else None
+        try:
+            vi = int(vi_raw) if vi_raw is not None else None
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({"error": f"variant_index must be an integer for item {item_id!r}"}), 400
         cart.append({
             "item_id": item_id,
             "quantity": qty,
@@ -2344,12 +2428,18 @@ def shop_bin_purchase():
     body = request.get_json(silent=True)
     if not body or not isinstance(body, dict):
         return jsonify({"error": "Invalid request body"}), 400
-    item_id = (body.get("item_id") or "").strip()
+    raw_item_id = body.get("item_id")
+    item_id = raw_item_id.strip() if isinstance(raw_item_id, str) else ""
     if not item_id:
         return jsonify({"error": "item_id is required"}), 400
     ack = body.get("acknowledged_spend") or {}
-    ack_clean = int(ack.get("clean_ep", 0)) if isinstance(ack, dict) else 0
-    ack_dirty = int(ack.get("dirty_ep", 0)) if isinstance(ack, dict) else 0
+    if not isinstance(ack, dict):
+        return jsonify({"error": "acknowledged_spend must be an object"}), 400
+    try:
+        ack_clean = int(ack.get("clean_ep", 0)) if isinstance(ack, dict) and ack else None
+        ack_dirty = int(ack.get("dirty_ep", 0)) if isinstance(ack, dict) and ack else None
+    except (TypeError, ValueError, OverflowError):
+        return jsonify({"error": "acknowledged_spend values must be integers"}), 400
     try:
         result = execute_bin_purchase(
             discord_id=user.get("id", ""),

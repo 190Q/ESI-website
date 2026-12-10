@@ -32,13 +32,15 @@ from _gdpr_common import (
     fetch_user_settings,
     require_discord_id,
 )
+from shop.api_keys import delete_user_keys, list_user_keys
 
 
 def _backup(conn, discord_id: str) -> str | None:
     settings = fetch_user_settings(conn, discord_id)
     tokens = fetch_remember_tokens(conn, discord_id)
     restriction = fetch_restriction(conn, discord_id)
-    if settings is None and not tokens and restriction is None:
+    shop_keys = list_user_keys(discord_id)
+    if settings is None and not tokens and restriction is None and not shop_keys:
         return None
     out_dir = ensure_export_dir()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -53,6 +55,7 @@ def _backup(conn, discord_id: str) -> str | None:
         "user_settings": settings,
         "remember_tokens": tokens,
         "restriction": restriction,
+        "shop_api_keys": shop_keys,
     }
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
@@ -78,14 +81,17 @@ def main():
     try:
         settings = fetch_user_settings(conn, discord_id)
         tokens = fetch_remember_tokens(conn, discord_id)
+        restriction = fetch_restriction(conn, discord_id)
+        shop_keys = list_user_keys(discord_id)
 
-        if settings is None and not tokens:
+        if settings is None and not tokens and restriction is None and not shop_keys:
             print(f"[INFO] No data found for discord_id={discord_id}. Nothing to delete.")
             return
 
         print(f"About to delete data for discord_id={discord_id}:")
         print(f"  - user_settings row:     {'yes' if settings else 'no'}")
         print(f"  - remember_tokens rows:  {len(tokens)}")
+        print(f"  - shop API keys:         {len(shop_keys)}")
         if not confirm("Proceed with irreversible deletion?", args.yes):
             print("[ABORTED] No changes made.")
             return
@@ -94,6 +100,7 @@ def main():
         if not args.no_backup:
             backup_path = _backup(conn, discord_id)
 
+        deleted_shop_keys = delete_user_keys(discord_id)
         cur = conn.cursor()
         deleted_settings = cur.execute(
             "DELETE FROM user_settings WHERE discord_id = ?", (discord_id,)
@@ -113,6 +120,7 @@ def main():
 
     print(f"[OK] Deleted {deleted_settings} user_settings row(s).")
     print(f"[OK] Deleted {deleted_tokens} remember_tokens row(s).")
+    print(f"[OK] Deleted {deleted_shop_keys} shop API key(s).")
     if deleted_restriction:
         print(f"[OK] Deleted {deleted_restriction} gdpr_restricted row(s).")
     if backup_path:

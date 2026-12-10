@@ -29,6 +29,7 @@ from _gdpr_common import (
     fetch_user_settings,
     require_discord_id,
 )
+from shop.api_keys import list_user_keys
 
 
 def build_export(conn, discord_id: str) -> dict:
@@ -51,6 +52,7 @@ def build_export(conn, discord_id: str) -> dict:
         "user_settings": settings,
         "remember_tokens": tokens,
         "restriction": restriction,
+        "shop_api_keys": list_user_keys(discord_id),
     }
 
 
@@ -89,7 +91,7 @@ def main():
     finally:
         conn.close()
 
-    if payload["user_settings"] is None and not payload["remember_tokens"]:
+    if payload["user_settings"] is None and not payload["remember_tokens"] and not payload["shop_api_keys"]:
         print(
             f"[WARN] No data found for discord_id={discord_id}. "
             "A valid response to the data subject is still "

@@ -229,6 +229,17 @@ def _resolve_multi_quantity(item: dict) -> dict:
       variant value as a fallback for contexts that lack variant info.
     """
     item = dict(item)
+    variants = item.get("variants")
+    if item.get("type") == "bin" and isinstance(variants, list) and len(variants) == 1:
+        variant = variants[0]
+        if isinstance(variant, dict):
+            if item.get("stock") is None and variant.get("stock") is not None:
+                item["stock"] = variant["stock"]
+            item["variants"] = [{**variant, "stock": item.get("stock")}]
+            for key in ("price", "max_quantity", "accepts_dirty_ep", "spend_order", "cooldown"):
+                if key in variant and (key != "cooldown" or variant[key] is not None):
+                    item[key] = variant[key]
+            item["active"] = bool(item.get("active")) and variant.get("active", True)
     raw_mq = item.get("max_quantity")
     has_cooldown = parse_duration(item.get("cooldown")) is not None
     valid_mq = (

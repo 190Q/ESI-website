@@ -22,6 +22,8 @@ import os
 import re
 import sys
 import time
+import threading
+from collections import deque
 from http.cookiejar import DefaultCookiePolicy
 from urllib.parse import quote as _urlquote, unquote as _urlunquote
 
@@ -34,6 +36,7 @@ from config import (
     _BASE_DIR, _UPLOAD_DIR, GATEWAY_PORT, ROUTES_URL, _GATEWAY_SECRET, DEV_MODE,
     _PUBLIC_ORIGIN,
 )
+from shop.api_keys import is_key_request as _is_shop_key_request
 
 
 # CSP inline-script hash computation
@@ -218,6 +221,9 @@ def _serve_custom_link(path: str):
         "external": target.startswith(("http://", "https://")),
     })
     if target.startswith("/api/") or target.startswith("/auth/"):
+        key_guard = _shop_key_gateway_guard(target)
+        if key_guard is not None:
+            return key_guard
         return _proxy_to_routes_path(target, pass_query=pass_query)
     if target.startswith("http://") or target.startswith("https://"):
         return _proxy_external_url(target, pass_query=pass_query)
@@ -583,6 +589,66 @@ _BANNED_METHODS = frozenset({
 })
 
 
+_SHOP_KEY_ATTEMPTS = {}
+_SHOP_KEY_ATTEMPTS_LOCK = threading.Lock()
+_SHOP_KEY_BODY_LIMIT = 16384
+
+
+def _shop_key_gateway_guard(path=None):
+    if not _is_shop_key_request(path or request.path, request.headers.get("Authorization")):
+        return None
+    g._shop_key_request = True
+    original = request.environ.get("werkzeug.proxy_fix.orig", {})
+    peer = original.get("REMOTE_ADDR") or request.remote_addr or ""
+    try:
+        peer_addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return jsonify({"error": "Secure connection required"}), 403
+    trusted = peer_addr.is_loopback or _is_cloudflare_peer(peer)
+    forwarded_ip = request.headers.get("CF-Connecting-IP") if _is_cloudflare_peer(peer) else None
+    if not forwarded_ip and peer_addr.is_loopback:
+        forwarded_ip = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    try:
+        client_ip = str(ipaddress.ip_address(forwarded_ip or peer))
+    except ValueError:
+        return jsonify({"error": "Invalid client address"}), 400
+    local_development = DEV_MODE and peer_addr.is_loopback and ipaddress.ip_address(client_ip).is_loopback
+    if not local_development and not (trusted and request.scheme == "https"):
+        return jsonify({"error": "Secure connection required"}), 403
+
+    now = time.monotonic()
+    with _SHOP_KEY_ATTEMPTS_LOCK:
+        for key, entries in list(_SHOP_KEY_ATTEMPTS.items()):
+            while entries and now - entries[0] >= 60:
+                entries.popleft()
+            if not entries:
+                del _SHOP_KEY_ATTEMPTS[key]
+        ip_key = ("ip", client_ip)
+        global_key = ("global",)
+        if ip_key not in _SHOP_KEY_ATTEMPTS and len(_SHOP_KEY_ATTEMPTS) >= 4096:
+            retry = 60
+        else:
+            ip_bucket = _SHOP_KEY_ATTEMPTS.setdefault(ip_key, deque())
+            global_bucket = _SHOP_KEY_ATTEMPTS.setdefault(global_key, deque())
+            if len(ip_bucket) >= 60:
+                retry = max(1, int(60 - (now - ip_bucket[0])) + 1)
+            elif len(global_bucket) >= 600:
+                retry = max(1, int(60 - (now - global_bucket[0])) + 1)
+            else:
+                ip_bucket.append(now)
+                global_bucket.append(now)
+                retry = 0
+    if retry:
+        response = jsonify({"error": "Rate limit exceeded", "retry_after": retry})
+        response.status_code = 429
+        response.headers["Retry-After"] = str(retry)
+        return response
+    request.max_content_length = _SHOP_KEY_BODY_LIMIT
+    if request.content_length is not None and request.content_length > _SHOP_KEY_BODY_LIMIT:
+        return jsonify({"error": "Request body too large"}), 413
+    return None
+
+
 @app.before_request
 def _gate_requests():
     g._analytics_t0 = time.perf_counter()
@@ -666,6 +732,9 @@ def _gate_requests():
             abort(403)
     # API and auth go through the proxy routes below
     if path.startswith(("/api/", "/auth/")):
+        key_guard = _shop_key_gateway_guard()
+        if key_guard is not None:
+            return key_guard
         # A default link that a custom link overrides must not be reachable
         # directly; users can only reach it through the custom link (which is
         # served internally by _serve_custom_link and bypasses this check).
@@ -720,7 +789,7 @@ def _ensure_analytics_session(response):
     and two Set-Cookie headers for the same name would race, leaving the
     beacon token bound to an id the browser never stored.
     """
-    if _ensure_session_cookie is None:
+    if _ensure_session_cookie is None or g.get("_shop_key_request"):
         return None
     if request.path.startswith(_ANALYTICS_SKIP_PREFIXES):
         return None
@@ -818,6 +887,9 @@ def _after_request(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if g.get("_shop_key_request"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers.add("Vary", "Authorization")
     _record_analytics(response, _ensure_analytics_session(response))
     return response
 
