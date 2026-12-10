@@ -283,6 +283,46 @@ _TYPES = {
         "action": "AWAITING FULFILLMENT", "action_bg": "#3a3010",
         "amount_color": "#c9a227",
     },
+    "quest_claim_submitted": {
+        "source_label": "ESI QUESTS",
+        "badge": "SUBMITTED", "badge_color": "#5b8dd9",
+        "icon": "send", "icon_color": "#5b8dd9",
+        "title": "Quest Claim Submitted",
+        "action": "AWAITING REVIEW", "action_bg": "#1a2a4a",
+        "amount_color": "#5b8dd9",
+    },
+    "quest_approved": {
+        "source_label": "ESI QUESTS",
+        "badge": "APPROVED", "badge_color": "#4a9a5a",
+        "icon": "trophy", "icon_color": "#c9a227",
+        "title": "Quest Reward Granted",
+        "action": "QUEST COMPLETE", "action_bg": "#1a4a3a",
+        "amount_color": "#4a9a5a",
+    },
+    "quest_rejected": {
+        "source_label": "ESI QUESTS",
+        "badge": "REJECTED", "badge_color": "#a04040",
+        "icon": "x", "icon_color": "#a04040",
+        "title": "Quest Claim Rejected",
+        "action": "REVIEW REQUIRED", "action_bg": "#4a1515",
+        "amount_color": "#a04040",
+    },
+    "quest_le_ready": {
+        "source_label": "ESI QUESTS",
+        "badge": "READY", "badge_color": "#c9a227",
+        "icon": "star", "icon_color": "#c9a227",
+        "title": "LE Reward Ready",
+        "action": "CONTACT HR / STRAT / CHIEF", "action_bg": "#3a3010",
+        "amount_color": "#c9a227",
+    },
+    "quest_le_paid": {
+        "source_label": "ESI QUESTS",
+        "badge": "PAID", "badge_color": "#4a9a5a",
+        "icon": "check", "icon_color": "#4a9a5a",
+        "title": "LE Reward Paid",
+        "action": "REWARD COMPLETE", "action_bg": "#1a4a3a",
+        "amount_color": "#4a9a5a",
+    },
 }
 
 # Uses $PLACEHOLDER markers replaced via str.replace to avoid CSS {} conflicts.
@@ -348,7 +388,7 @@ body{background:transparent;font-family:'Segoe UI',system-ui,-apple-system,sans-
 <div class="card">
   <div class="inner">
     <div class="top">
-      <span class="shop-lbl">ESI SHOP</span>
+      <span class="shop-lbl">$SOURCE_LABEL</span>
       <span class="badge" style="border-color:$BADGE_COLOR;color:$BADGE_COLOR">$BADGE_TEXT</span>
     </div>
     <div class="ico" style="background:$ICON_BG">
@@ -374,7 +414,7 @@ _HIDE_AMOUNT_TYPES = {
     "creator_application_submitted", "creator_application_approved",
     "creator_application_rejected", "creator_granted", "creator_revoked",
     "creator_request_submitted", "creator_request_approved",
-    "creator_request_rejected",
+    "creator_request_rejected", "quest_claim_submitted", "quest_rejected",
 }
 
 def _build_html(
@@ -385,6 +425,7 @@ def _build_html(
     fields: list[tuple[str, str]],
     comment: str = "",
     card_type: str = "",
+    amount_unit: str = "EP",
 ) -> str:
     esc = _html.escape
     icon_color = cfg["icon_color"]
@@ -413,6 +454,7 @@ def _build_html(
     hide_amount = card_type in _HIDE_AMOUNT_TYPES
 
     html = _TEMPLATE
+    html = html.replace("$SOURCE_LABEL", esc(cfg.get("source_label", "ESI SHOP")))
     html = html.replace("$BADGE_TEXT", esc(cfg["badge"]))
     html = html.replace("$BADGE_COLOR", cfg["badge_color"])
     html = html.replace("$ICON_BG", icon_bg)
@@ -426,7 +468,7 @@ def _build_html(
             '    <div style="height:56px"></div>\n',
         )
     else:
-        html = html.replace("$AMOUNT_DISPLAY", esc(f"{_num(amount)} EP"))
+        html = html.replace("$AMOUNT_DISPLAY", esc(f"{_num(amount)} {amount_unit}"))
         html = html.replace("$AMOUNT_COLOR", cfg["amount_color"])
         html = html.replace("$AMOUNT_LABEL", esc(amount_label))
     html = html.replace("$STATS_HTML", stats_html)
@@ -451,6 +493,7 @@ def render_card(
     amount_label: str = "amount",
     fields: list[tuple[str, str]] | None = None,
     comment: str = "",
+    amount_unit: str = "EP",
 ) -> bytes | None:
     """Render a notification card to PNG bytes.
 
@@ -478,7 +521,10 @@ def render_card(
     if not cfg:
         print(f"[DM_CARDS] Unknown card type: {card_type!r}", file=sys.stderr)
         return None
-    html = _build_html(cfg, item_name, amount, amount_label, fields or [], comment, card_type=card_type)
+    html = _build_html(
+        cfg, item_name, amount, amount_label, fields or [], comment,
+        card_type=card_type, amount_unit=amount_unit,
+    )
     png = _screenshot_html(html)
     if png:
         return png

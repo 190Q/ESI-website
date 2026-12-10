@@ -1,0 +1,468 @@
+import importlib
+import json
+import logging
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime, timezone
+from unittest.mock import Mock, patch
+
+from quests import access, announcement, service
+from shop import cycle_announcement
+
+
+class QuestServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        for target, value in (
+            ("quests.db._QUESTS_DB", os.path.join(self.temp.name, "quests.db")),
+            ("quests.db._init_done", False),
+            ("quests.service._QUEST_PROGRESS_DB", os.path.join(self.temp.name, "progress.db")),
+        ):
+            mocked = patch(target, value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+
+    def test_creation_editing_and_shared_rewards(self):
+        payload = {
+            "title": "Sample Quest", "cadence": "weekly", "id": "manual",
+            "status": "active", "verification": "tracked", "quest_points": 0,
+            "base_ep": 40, "le_amount": 4, "ep_per_le": 999,
+        }
+        first = service.admin_upsert_quest(payload, "manager")["quest"]
+        second = service.admin_upsert_quest(payload, "manager")["quest"]
+        self.assertEqual((first["id"], second["id"]), ("sample-quest", "sample-quest-2"))
+        self.assertEqual((first["status"], first["verification"]), ("draft", "proof"))
+        self.assertEqual(first["quest_points"], 0)
+        self.assertEqual(first["converted_ep"], 4 * service._DONATION_LE_TO_EP_RATE)
+        self.assertEqual(service._badge_for_points(25), "Silver")
+        self.assertEqual(service._badge_for_points(350), "[Name] Badge")
+
+        service.admin_set_quest_active(first["id"], "active", "manager")
+        tracked = dict(payload, metric_key="wars", metric_target=3)
+        edited = service.admin_upsert_quest(tracked, "manager", first["id"])["quest"]
+        self.assertEqual((edited["status"], edited["verification"], edited["metric_target"]), ("active", "tracked", 3))
+        with self.assertRaises(service.QuestError):
+            service.admin_upsert_quest(dict(tracked, metric_target=0), "manager", first["id"])
+
+        service.admin_upsert_quest(payload, "manager", first["id"])
+        with patch.object(service, "resolve_uuid_for_user", return_value=("PLAYER-A", "Player")), \
+             patch.object(service, "_send_quest_card"):
+            claim = service.submit_claim("123", first["id"], "all_ep", proof_note="proof")["claim"]
+        self.assertEqual((claim["ep_per_le"], claim["quest_points"]), (service._DONATION_LE_TO_EP_RATE, 0))
+        with closing(sqlite3.connect(service._QUEST_PROGRESS_DB)) as conn:
+            conn.execute("CREATE TABLE quest_progress (player TEXT, points INTEGER, badge TEXT, last_updated TEXT)")
+            conn.execute("INSERT INTO quest_progress VALUES (?, ?, ?, ?)", ("player-a", 5, "", "2026-01-01"))
+            conn.commit()
+        with patch.object(service, "_load_current_guild_members", return_value=({"player-a"}, set())), \
+             patch.object(service, "_load_player_identity_maps", return_value=({}, {}, {}, {})):
+            players = service.admin_list_players()
+        self.assertEqual(len(players), 1)
+        self.assertEqual((players[0]["username"], players[0]["quest_points"], players[0]["pending"]), ("Player", 5, 1))
+
+    def test_cycle_boundaries_and_claim_rollover(self):
+        def utc(value):
+            return datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+
+        self.assertEqual(
+            service._cycle_bounds("weekly", utc("2026-12-07T13:59:59")),
+            (utc("2026-11-30T14:00:00"), utc("2026-12-07T14:00:00")),
+        )
+        self.assertEqual(
+            service._cycle_bounds("weekly", utc("2026-12-07T14:00:00")),
+            (utc("2026-12-07T14:00:00"), utc("2026-12-14T14:00:00")),
+        )
+        self.assertEqual(
+            service._cycle_bounds("monthly", utc("2028-03-01T13:59:59")),
+            (utc("2028-02-01T14:00:00"), utc("2028-03-01T14:00:00")),
+        )
+        self.assertEqual(
+            service._cycle_bounds("monthly", utc("2026-12-01T14:00:00")),
+            (utc("2026-12-01T14:00:00"), utc("2027-01-01T14:00:00")),
+        )
+
+        class Clock(datetime):
+            current = utc("2026-12-07T14:00:00")
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        with patch.object(service, "_dt", Clock), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player", "Player")), \
+             patch.object(service, "_send_quest_card"), \
+             patch.object(service, "_grant_rewards", return_value={}), \
+             patch.object(service, "_send_reward_notifications"):
+            payload = {"title": "Recurring", "cadence": "weekly", "starts_at": "2030-01-01T00:00:00Z",
+                       "ends_at": "2030-01-02T00:00:00Z"}
+            quest = service.admin_upsert_quest(payload, "Manager")["quest"]
+            self.assertEqual(quest["starts_at"], "2026-12-07T14:00:00+00:00")
+            service.admin_set_quest_active(quest["id"], "active", "Manager")
+            first = service.submit_claim("123", quest["id"], "ep_le", proof_note="proof")["claim"]
+            self.assertEqual(first["quest_ends_at"], "2026-12-14T14:00:00+00:00")
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quest["id"], "ep_le", proof_note="proof")
+            Clock.current = utc("2026-12-14T14:00:00")
+            board = service.get_player_board("123")["quests"][0]
+            self.assertTrue(board["can_claim"])
+            second = service.submit_claim("123", quest["id"], "ep_le", proof_note="next week")["claim"]
+            service.admin_review_claim(first["id"], "approve", "Manager")
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quest["id"], "ep_le", proof_note="duplicate")
+            self.assertEqual(service.admin_list_queue()["pending_claims"][0]["id"], second["id"])
+            service.admin_review_claim(second["id"], "approve", "Manager")
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quest["id"], "ep_le", proof_note="duplicate")
+            Clock.current = utc("2026-12-21T14:00:00")
+            self.assertTrue(service.get_player_board("123")["quests"][0]["can_claim"])
+
+            once = service.admin_upsert_quest({"title": "Once", "cadence": "monthly", "once_only": True}, "Manager")["quest"]
+            service.admin_set_quest_active(once["id"], "active", "Manager")
+            once_claim = service.submit_claim("123", once["id"], "ep_le", proof_note="proof")["claim"]
+            service.admin_review_claim(once_claim["id"], "approve", "Manager")
+            Clock.current = utc("2027-01-01T14:00:00")
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", once["id"], "ep_le", proof_note="duplicate")
+
+            tracked = service.admin_upsert_quest(
+                {"title": "Tracked", "cadence": "monthly", "metric_key": "wars", "metric_target": 3}, "Manager"
+            )["quest"]
+            service.admin_set_quest_active(tracked["id"], "active", "Manager")
+            with patch.object(service, "_metric_at_or_before", side_effect=[10, 13]) as metric:
+                board = service.get_player_board("123")["quests"]
+                progress = next(item for item in board if item["id"] == tracked["id"])["progress"]
+                self.assertTrue(progress["complete"])
+                self.assertEqual(metric.call_args_list[0].args[2], utc("2027-01-01T14:00:00"))
+
+            with service.db_conn(write=True) as conn:
+                conn.execute("UPDATE quests SET starts_at=?, ends_at=? WHERE id=?",
+                             ("2026-12-01T14:00:00+00:00", "2026-12-31T14:00:00+00:00", quest["id"]))
+            board = service.get_player_board("123")
+            self.assertEqual(board["cycle_ends_at"], {
+                "weekly": "2027-01-04T14:00:00+00:00",
+                "monthly": "2027-02-01T14:00:00+00:00",
+            })
+            self.assertEqual(next(item for item in board["quests"] if item["id"] == quest["id"])["ends_at"],
+                             "2026-12-31T14:00:00+00:00")
+            edited = service.admin_upsert_quest(payload, "Manager", quest["id"])["quest"]
+            self.assertFalse(edited["is_open"])
+            with service.db_conn() as conn:
+                row = conn.execute("SELECT starts_at, ends_at FROM quests WHERE id=?", (quest["id"],)).fetchone()
+                self.assertEqual(tuple(row), ("2026-12-01T14:00:00+00:00", "2026-12-31T14:00:00+00:00"))
+            self.assertTrue(next(item for item in service.admin_list_quests() if item["id"] == quest["id"])["legacy_schedule"])
+            cleared = service.admin_upsert_quest(dict(payload, clear_legacy_schedule=True), "Manager", quest["id"])["quest"]
+            self.assertTrue(cleared["is_open"])
+
+    def test_weekly_announcement_uses_environment_and_cycle_boundary(self):
+        before = datetime(2026, 12, 7, 13, 59, 59, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
+        response = Mock(ok=True)
+        response.json.return_value = {"id": "message"}
+        with patch.object(announcement, "DISCORD_TOKEN", "test"), \
+             patch("shop.cycle_announcement._requests.post", return_value=response) as post:
+            for dev, channel in ((False, "1380986002419748905"), (True, "1516496360629862430")):
+                with self.subTest(dev=dev), patch.object(announcement, "DEV_MODE", dev):
+                    self.assertTrue(announcement.announce_weekly_quests_if_due(before)["skipped"])
+                    self.assertTrue(announcement.announce_weekly_quests_if_due(before)["skipped"])
+                    self.assertTrue(announcement.announce_weekly_quests_if_due(after)["ok"])
+                    self.assertTrue(announcement.announce_weekly_quests_if_due(after)["skipped"])
+                    args, kwargs = post.call_args
+                    self.assertTrue(args[0].endswith(f"/channels/{channel}/messages"))
+                    self.assertEqual(kwargs["json"], {
+                        "content": "<@&1054877074491453510>\nNew Weekly quests are out!",
+                        "allowed_mentions": {"parse": [], "roles": ["1054877074491453510"], "users": []},
+                    })
+            self.assertEqual(post.call_count, 2)
+            with patch.object(announcement, "DEV_MODE", False):
+                following_week = datetime(2026, 12, 14, 14, 0, tzinfo=timezone.utc)
+                self.assertTrue(announcement.announce_weekly_quests_if_due(following_week)["ok"])
+                self.assertTrue(announcement.announce_weekly_quests_if_due(following_week)["skipped"])
+            self.assertEqual(post.call_count, 3)
+            cycle_announcement._post_announcement("channel", "Shop update", {
+                "citizen_role_id": "111", "flame_role_id": "222",
+            })
+            self.assertEqual(post.call_args.kwargs["json"]["allowed_mentions"]["roles"], ["111", "222"])
+
+    def test_weekly_announcement_retries_and_prevents_concurrent_sends(self):
+        before = datetime(2026, 12, 7, 13, 59, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
+        with patch.object(announcement, "DEV_MODE", False), patch.object(announcement, "DISCORD_TOKEN", "test"), \
+             patch.object(announcement, "_post_discord_message") as post:
+            announcement.announce_weekly_quests_if_due(before)
+            post.return_value = {"ok": False, "error": "unavailable"}
+            self.assertFalse(announcement.announce_weekly_quests_if_due(after)["ok"])
+            def send(*args):
+                self.assertTrue(announcement.announce_weekly_quests_if_due(after)["skipped"])
+                return {"ok": True}
+            post.side_effect = send
+            self.assertTrue(announcement.announce_weekly_quests_if_due(after)["ok"])
+            self.assertTrue(announcement.announce_weekly_quests_if_due(after)["skipped"])
+            self.assertEqual(post.call_count, 2)
+
+    def test_ordering_and_filtered_logs(self):
+        quests = [service.admin_upsert_quest({"title": name, "cadence": "weekly"}, "Manager")["quest"]
+                  for name in ("First", "Second", "Third")]
+        ids = [quest["id"] for quest in quests]
+        service.admin_reorder_quests([ids[2], ids[0]], "Manager")
+        self.assertEqual([quest["id"] for quest in service.admin_list_quests()], [ids[2], ids[0], ids[1]])
+        with self.assertRaises(service.QuestError):
+            service.admin_reorder_quests([ids[0], ids[0]], "Manager")
+        changes = service.admin_query_logs({"view": "changes", "action": "quests_reordered", "actor": "mana"})
+        self.assertEqual((changes["total"], changes["logs"][0]["details"]["order"]), (1, [ids[2], ids[0], ids[1]]))
+        self.assertEqual(service.admin_query_logs({"view": "activity"})["total"], 0)
+        self.assertEqual(service.admin_query_logs({"view": "changes", "target": "Third"})["total"], 2)
+
+    def test_reorder_route_requires_quest_manager(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        first = service.admin_upsert_quest({"title": "First", "cadence": "weekly"}, "Manager")["quest"]["id"]
+        second = service.admin_upsert_quest({"title": "Second", "cadence": "weekly"}, "Manager")["quest"]["id"]
+        with routes.app.test_request_context("/api/admin/quests/reorder", method="POST",
+                                             json={"ordered_ids": [second, first]}), \
+             patch.object(routes, "_QUEST_ADMIN", {"manager"}), \
+             patch.object(routes, "_require_login", return_value=({"id": "1", "roles": []}, None)) as login:
+            self.assertEqual(routes.admin_quests_reorder.__wrapped__()[1], 403)
+            self.assertEqual([quest["id"] for quest in service.admin_list_quests()], [first, second])
+            login.return_value = ({"id": "1", "roles": ["manager"], "username": "Manager"}, None)
+            self.assertEqual(routes.admin_quests_reorder.__wrapped__()[1], 403)
+            request = access.pending_approvals()[0]
+            access.resolve_approval(request["id"], True, "Owner")
+            self.assertTrue(routes.admin_quests_reorder.__wrapped__().get_json()["ok"])
+            self.assertEqual([quest["id"] for quest in service.admin_list_quests()], [second, first])
+
+    def test_permission_requests_preserve_approved_access_and_rejection(self):
+        self.assertEqual(access.effective_level("1", "Manager", 1), (0, True))
+        first = access.pending_approvals()[0]
+        access.resolve_approval(first["id"], True, "Owner")
+        self.assertEqual(access.effective_level("1", "Manager", 2), (1, True))
+        promotion = access.pending_approvals()[0]
+        access.resolve_approval(promotion["id"], False, "Owner")
+        for _ in range(3):
+            self.assertEqual(access.effective_level("1", "Manager", 2), (1, False))
+        self.assertEqual(access.pending_approvals(), [])
+        self.assertEqual(access.effective_level("1", "Manager", 1), (1, False))
+        self.assertEqual(access.effective_level("1", "Manager", 2), (1, True))
+        access.resolve_approval(access.pending_approvals()[0]["id"], True, "Owner")
+        self.assertEqual(access.effective_level("1", "Manager", 0), (0, False))
+        access.set_permission("1", 1, "Owner")
+        self.assertEqual(access.effective_level("1", "Manager", 2), (1, False))
+        access.set_permission("1", None, "Owner")
+        self.assertEqual(access.effective_level("1", "Manager", 2), (2, False))
+
+    def test_user_controls_and_owner_approvals_enforce_hierarchy(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        owner = {"id": "9", "username": "Owner", "roles": []}
+        parliament = {"id": "2", "username": "Parliament", "roles": []}
+        access.set_permission("2", 2, "Owner")
+
+        def call(function, user, args=(), body=None):
+            with routes.app.test_request_context("/", method="POST", json=body or {}), \
+                 patch.object(routes, "_require_login", return_value=(user, None)), \
+                 patch.object(routes, "_quest_target_role_level", return_value=1), \
+                 patch.object(routes, "_dm_in_background"):
+                result = function.__wrapped__(*args)
+                return result[1] if isinstance(result, tuple) else result.status_code
+
+        with patch.dict(os.environ, {"OWNER": "9"}):
+            self.assertEqual(call(routes.admin_quests_set_permissions, parliament, ("2",), {"level": 1}), 403)
+            self.assertEqual(call(routes.admin_quests_set_permissions, parliament, ("9",), {"level": 1}), 403)
+            self.assertEqual(call(routes.admin_quests_set_permissions, parliament, ("3",), {"level": 2}), 403)
+            self.assertEqual(call(routes.admin_quests_set_permissions, parliament, ("3",), {"level": 1}), 200)
+            self.assertEqual(access.get_access("3")["override_level"], 1)
+            self.assertEqual(call(routes.admin_quests_set_ban, parliament, ("3",),
+                                  {"scope": "board", "banned": True, "reason": "Reason"}), 200)
+            self.assertTrue(access.get_access("3")["board_banned"])
+
+            access.effective_level("4", "Manager", 1)
+            approval = access.pending_approvals()[0]
+            self.assertEqual(call(routes.admin_quests_resolve_privilege, parliament, (approval["id"], "approve")), 403)
+            with routes.app.test_request_context("/", method="POST"), \
+                 patch.object(routes, "_require_login", return_value=(owner, None)), \
+                 patch.object(routes, "_quest_target_role_level", return_value=0):
+                self.assertEqual(routes.admin_quests_resolve_privilege.__wrapped__(approval["id"], "approve")[1], 409)
+            self.assertEqual(call(routes.admin_quests_resolve_privilege, owner, (approval["id"], "approve")), 200)
+            self.assertEqual(access.effective_level("4", "Manager", 1), (1, False))
+            access.effective_level("5", "Banned", 1)
+            access.set_ban("5", "admin", True, "Reason", "Owner")
+            with routes.app.test_request_context("/api/admin/quests/state"), \
+                 patch.object(routes, "_require_login", return_value=(
+                     {"id": "5", "username": "Banned", "roles": ["manager"]}, None)), \
+                 patch.object(routes, "_QUEST_ADMIN", {"manager"}):
+                self.assertTrue(routes.admin_quests_state.__wrapped__().get_json()["admin_banned"])
+            self.assertEqual(access.pending_approvals(), [])
+
+    def test_maintenance_bans_and_unlinked_members(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        owner = {"id": "9", "username": "Owner", "roles": []}
+        manager = {"id": "1", "username": "Manager", "roles": []}
+        access.set_permission("1", 1, "Owner")
+        board = {"quests": [{"id": "quest", "active_claim": {"proof_note": "private"},
+                             "completed": True, "can_claim": True}], "claims": [{"proof_note": "private"}],
+                 "quest_points": 5, "badge": "Gold"}
+        settings = {"enabled": False, "board": {"show_claims": False, "show_summary": False},
+                    "admin": {"show_queue_tab": False, "allow_quest_edit": False}}
+        access.update_settings(settings, "Owner")
+        with patch.dict(os.environ, {"OWNER": "9"}), \
+             patch.object(routes, "is_guild_member", return_value=True), \
+             patch.object(routes, "_get_player_quest_board", side_effect=lambda _: json.loads(json.dumps(board))), \
+             patch.object(routes, "_require_login", return_value=(manager, None)) as login:
+            with routes.app.test_request_context("/api/quests/me"):
+                response = routes.quests_me.__wrapped__().get_json()
+                self.assertEqual((response["claims"], response["quests"][0]["active_claim"]), ([], None))
+                self.assertIsNone(response["quest_points"])
+                self.assertFalse(response["quests"][0]["can_claim"])
+            with routes.app.test_request_context("/api/quests/claims"):
+                self.assertEqual(routes.quest_claims.__wrapped__()[1], 503)
+            with routes.app.test_request_context("/api/admin/quests/queue"):
+                self.assertEqual(routes.admin_quests_queue.__wrapped__()[1], 403)
+            with routes.app.test_request_context("/api/admin/quests", method="POST", json={}):
+                self.assertEqual(routes.admin_quests_create.__wrapped__()[1], 403)
+            access.update_settings({"admin": {"affected_user_types": ["!quest_managers"]}}, "Owner")
+            self.assertTrue(routes._quest_effective_maintenance(access.get_settings(), manager, "admin")["show_queue_tab"])
+            access.update_settings({"admin": {"affected_user_types": None}}, "Owner")
+            access.set_ban("1", "admin", True, "Reason", "Owner")
+            with routes.app.test_request_context("/api/admin/quests"):
+                self.assertEqual(routes.admin_quests_list.__wrapped__()[1], 403)
+            access.set_ban("1", "board", True, "Reason", "Owner")
+            with routes.app.test_request_context("/api/quests/me"):
+                self.assertEqual(routes.quests_me.__wrapped__()[1], 403)
+            login.return_value = (owner, None)
+            with routes.app.test_request_context("/api/quests/me"):
+                response = routes.quests_me.__wrapped__().get_json()
+                self.assertEqual(response["claims"], board["claims"])
+                self.assertTrue(response["quests"][0]["can_claim"])
+
+            members = [{"user": {"id": "3", "username": "Unlinked"}, "roles": ["member"]}]
+            with routes.app.test_request_context("/api/admin/quests/users"), \
+                 patch.object(routes, "_admin_quest_players", return_value=[]), \
+                 patch.object(routes, "DISCORD_TOKEN", "test"), patch.object(routes, "DISCORD_GUILD_ID", "test"), \
+                 patch.object(routes.requests, "get", return_value=Mock(ok=True, json=lambda: members)):
+                users = routes.admin_quests_users.__wrapped__().get_json()["users"]
+                self.assertEqual((users[0]["uuid"], users[0]["discord_id"]), ("discord:3", "3"))
+                self.assertTrue(users[0]["roles_verified"])
+
+            access.update_settings({"board": {"eta_iso": "2020-01-01T00:00:00Z"}}, "Owner")
+            with routes.app.test_request_context("/api/quests"), patch.object(routes, "_dm_in_background") as dm:
+                routes.quests_list.__wrapped__()
+                routes.quests_list.__wrapped__()
+                self.assertEqual(dm.call_count, 1)
+
+    def test_players_only_include_current_guild_members(self):
+        snapshot = os.path.join(self.temp.name, "snapshot.db")
+        matches = os.path.join(self.temp.name, "matches.json")
+        points = os.path.join(self.temp.name, "points.db")
+        first = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        second = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        third = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        fourth = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        fifth = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        with open(matches, "w", encoding="utf-8") as file:
+            json.dump({"123": {"uuid": first.upper(), "username": "OldName"},
+                       "456": {"uuid": second, "username": "CurrentName"},
+                       "789": {"uuid": fourth, "username": "MemberName"}}, file)
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.execute("CREATE TABLE player_stats (uuid TEXT, username TEXT, guild_prefix TEXT)")
+            conn.executemany("INSERT INTO player_stats VALUES (?, ?, ?)", [
+                (first, "NewName", "ESI"), (second, "CurrentName", "OTHER"),
+                (fourth, "MemberName", "esi"), (fifth, "OnlyClaim", "ESI"),
+                (None, "NameOnly", "ESI"),
+            ])
+            conn.commit()
+        with closing(sqlite3.connect(points)) as conn:
+            conn.execute("CREATE TABLE esi_points (uuid TEXT, username TEXT)")
+            conn.executemany("INSERT INTO esi_points VALUES (?, ?)", [
+                (second, "LegacyName"), (second, "NewName"), (fourth, "MemberLegacy"),
+            ])
+            conn.commit()
+        with closing(sqlite3.connect(service._QUEST_PROGRESS_DB)) as conn:
+            conn.execute("CREATE TABLE quest_progress (player TEXT, points INTEGER, badge TEXT, last_updated TEXT)")
+            conn.executemany("INSERT INTO quest_progress VALUES (?, ?, ?, ?)", [
+                (first.upper(), 50, "No Badge", "2026-01-01"),
+                ("LegacyName", 5, "", "2026-01-01"),
+                (third, 2, "", "2026-01-01"),
+                ("MemberLegacy", 25, " no badge ", "2026-01-01"),
+                ("NAMEONLY", 3, "Special Badge", "2026-01-01"),
+                ("NewName", 7, "", "2026-01-01"),
+            ])
+            conn.commit()
+        quest = service.admin_upsert_quest({"title": "Claim test", "cadence": "weekly"}, "manager")["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "manager")
+        identities = {"123": (first.upper(), "OldName"), "456": (second, "NewName"), "555": (fifth, "OnlyClaim")}
+        with patch.object(service, "resolve_uuid_for_user", side_effect=lambda did: identities[did]), \
+             patch.object(service, "_send_quest_card"):
+            for discord_id in identities:
+                service.submit_claim(discord_id, quest["id"], "ep_le", proof_note="proof")
+        with patch("shop.admin._USERNAME_MATCHES_JSON", matches), \
+             patch("shop.admin._POINTS_DB", points), \
+             patch("shop.admin._get_latest_api_db", return_value=snapshot):
+            players = {player["uuid"]: player for player in service.admin_list_players()}
+            all_players = service.admin_list_players(include_all=True)
+            self.assertEqual(sum(player["discord_id"] == "789" for player in all_players), 1)
+            from shop.admin import _load_player_identity_maps
+            discord, names, current, aliases = _load_player_identity_maps()
+            self.assertEqual((discord[first], names[first], current[first]), ("123", "OldName", "NewName"))
+            self.assertNotIn(second, current)
+            self.assertIn("LegacyName", aliases[second])
+        self.assertEqual(set(players), {first.upper(), "MemberLegacy", "NAMEONLY", fifth})
+        self.assertEqual((players[first.upper()]["username"], players[first.upper()]["discord_id"],
+                          players[first.upper()]["pending"]), ("NewName", "123", 1))
+        self.assertIn("OldName", players[first.upper()]["aliases"])
+        self.assertEqual((players["MemberLegacy"]["username"], players["MemberLegacy"]["discord_id"]),
+                         ("MemberName", "789"))
+        self.assertEqual((players[first.upper()]["badge"], players["MemberLegacy"]["badge"]), ("Gold", "Silver"))
+        self.assertEqual(players["NAMEONLY"]["badge"], "Special Badge")
+        self.assertEqual(players[fifth]["badge"], "No Badge")
+        self.assertEqual(players["NAMEONLY"]["quest_points"], 3)
+        self.assertEqual(players[fifth]["claims"], 1)
+        with patch.object(service, "resolve_uuid_for_user", return_value=(first.upper(), "NewName")):
+            board = service.get_player_board("123")
+        self.assertEqual((board["quest_points"], board["badge"]), (50, "Gold"))
+        with closing(sqlite3.connect(service._QUEST_PROGRESS_DB)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM quest_progress").fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT points, badge FROM quest_progress WHERE player = ?",
+                                          (first.upper(),)).fetchone(), (50, "No Badge"))
+        with service.db_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0], 3)
+
+        old_snapshot = os.path.join(self.temp.name, "old_snapshot.db")
+        with closing(sqlite3.connect(old_snapshot)) as conn:
+            conn.execute("CREATE TABLE player_stats (uuid TEXT, username TEXT)")
+            conn.execute("INSERT INTO player_stats VALUES (?, ?)", (first, "NewName"))
+            conn.commit()
+        with patch("shop.admin._get_latest_api_db", return_value=old_snapshot):
+            self.assertEqual(service.admin_list_players(), [])
+            from shop.admin import _load_current_guild_members
+            self.assertIn(first, _load_current_guild_members()[0])
+
+
+class QuestGatewayTests(unittest.TestCase):
+    def test_quest_deep_links_are_served(self):
+        with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
+            import main
+        with patch.object(main, "_HAS_BAN", False), \
+             patch.object(main, "_record_request", None), \
+             patch.object(main, "_ensure_session_cookie", None):
+            client = main.app.test_client()
+            for path in ("/quests", "/quests/", "/quests/manage", "/quests/manage/"):
+                with self.subTest(path=path):
+                    response = client.get(path)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(b"<!DOCTYPE html>", response.data)
+                    response.close()
+            response = client.get("/unrecognised-page")
+            self.assertEqual(response.status_code, 404)
+            response.close()
+            for path in ("/js/quest-art.js", "/images/questboard.png",
+                         "/css/fonts/minecraft.css", "/public/fonts/Monocraft-Regular.ttf"):
+                response = client.get(path)
+                self.assertEqual(response.status_code, 200)
+                response.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

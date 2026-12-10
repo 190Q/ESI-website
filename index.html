@@ -34,8 +34,9 @@
   <script src="/js/panel-views.js?v=20261001"></script>
   <script src="/js/theme-images.js"></script>
   <script src="/js/theme-patterns.js"></script>
-  <script type="module" crossorigin src="/assets/index-CUk10-Hf.js"></script>
-  <link rel="stylesheet" crossorigin href="/assets/index-CHrEgIEP.css">
+  <script type="module" crossorigin src="/assets/index-B0zU268i.js"></script>
+  <link rel="stylesheet" crossorigin href="/assets/index-1xwpgj_p.css">
+  <link rel="stylesheet" href="/css/quests.css?v=20261210f">
 </head>
 <body>
   <script>
@@ -60,6 +61,7 @@
       if (f === 'shop' && p[1] === 'studio') panel = 'creator-studio';
       if (f === 'guild' && p[1] === 'info') panel = 'guild-info';
       if (f === 'guild' && p[1] === 'health') panel = 'guild-health';
+      if (f === 'quests' && p[1] === 'manage') panel = 'quests-admin';
       if (panel !== 'player') {
         css += '#panel-player.panel.active{display:none!important}';
         css += '#panel-' + panel + '.panel{display:block!important;flex:1!important}';
@@ -117,6 +119,7 @@
               var n = JSON.parse(nc);
               if (n.creatorStudio) css += '#creatorStudioNavItem{display:list-item!important}';
               if (n.shopAdmin) css += '#shopAdminNavItem{display:list-item!important}';
+              if (n.questsAdmin) css += '#questsAdminNavItem{display:list-item!important}';
               if (n.guildInfo) css += '#guildInfoNavItem{display:list-item!important}';
               if (n.manage) {
                 css += '#manageSection{display:block!important}';

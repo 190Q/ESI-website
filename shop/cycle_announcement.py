@@ -523,17 +523,9 @@ def _build_cycle_message(ended_cycle_id: int, target: dict) -> tuple[str, dict]:
     }
 
 
-def _post_announcement(channel_id: str, content: str, target: dict) -> dict:
+def _post_discord_message(channel_id: str, content: str, role_ids: list[str]) -> dict:
     chunks = _split_message_for_discord(content, limit=2000)
-    role_ids = list(
-        dict.fromkeys(
-            [
-                str(target["citizen_role_id"]).strip(),
-                str(target["flame_role_id"]).strip(),
-            ]
-        )
-    )
-    role_ids = [rid for rid in role_ids if rid]
+    role_ids = list(dict.fromkeys(str(role_id).strip() for role_id in role_ids if str(role_id).strip()))
     message_ids: list[str] = []
     for chunk in chunks:
         try:
@@ -572,6 +564,12 @@ def _post_announcement(channel_id: str, content: str, target: dict) -> dict:
         if msg_id:
             message_ids.append(msg_id)
     return {"ok": True, "message_ids": message_ids, "chunk_count": len(chunks)}
+
+
+def _post_announcement(channel_id: str, content: str, target: dict) -> dict:
+    return _post_discord_message(
+        channel_id, content, [target["citizen_role_id"], target["flame_role_id"]]
+    )
 
 
 def send_cycle_end_announcement(

@@ -110,6 +110,7 @@ def _dm_card_in_background(
     fallback_text: str = "",
     low_urgency: bool = False,
     comment: str = "",
+    amount_unit: str = "EP",
 ):
     """Render a branded card PNG and send it as a DM image.
 
@@ -123,7 +124,9 @@ def _dm_card_in_background(
     except Exception:
         pass
     from shop.dm_cards import render_card
-    png = render_card(card_type, item_name, amount, amount_label, fields, comment)
+    png = render_card(
+        card_type, item_name, amount, amount_label, fields, comment, amount_unit,
+    )
     if png:
         threading.Thread(
             target=_send_discord_dm, args=(discord_id, "", png), daemon=True,

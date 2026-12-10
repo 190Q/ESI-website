@@ -43,6 +43,12 @@ export default function Sidebar() {
                 <span className="nav-label">Shop</span>
               </a>
             </li>
+            <li id="questsNavItem">
+              <a href="#" className="nav-item" data-panel="quests">
+                <span className="nav-icon"><TicketIcon /></span>
+                <span className="nav-label">Quest Board</span>
+              </a>
+            </li>
             <li id="creatorStudioNavItem" style={{ display: 'none' }}>
               <a href="#" className="nav-item" data-panel="creator-studio">
                 <span className="nav-icon"><TagIcon /></span>
@@ -85,6 +91,12 @@ export default function Sidebar() {
               <a href="#" className="nav-item" data-panel="shop-admin">
                 <span className="nav-icon"><ShopIcon /></span>
                 <span className="nav-label">Manage Shop</span>
+              </a>
+            </li>
+            <li id="questsAdminNavItem" style={{ display: 'none' }}>
+              <a href="#" className="nav-item" data-panel="quests-admin">
+                <span className="nav-icon"><TicketIcon /></span>
+                <span className="nav-label">Manage Quests</span>
               </a>
             </li>
             <li id="guildInfoNavItem" style={{ display: 'none' }}>

@@ -1,0 +1,940 @@
+import json
+import mimetypes
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+try:
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is not installed")
+class QuestBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.playwright = sync_playwright().start()
+        if not Path(cls.playwright.chromium.executable_path).is_file():
+            cls.playwright.stop()
+            raise unittest.SkipTest("Playwright Chromium is not installed")
+        try:
+            cls.browser = cls.playwright.chromium.launch()
+        except PlaywrightError as exc:
+            cls.playwright.stop()
+            raise unittest.SkipTest(f"Playwright Chromium cannot start: {exc}") from exc
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.playwright.stop()
+
+    def setUp(self):
+        self.calls = []
+        self.errors = []
+        self.admin_state = None
+        self.admin_users = None
+        self.approvals = []
+        self.quest = {
+            "id": "first", "title": "First quest", "description": "Complete a task",
+            "cadence": "weekly", "status": "draft", "verification": "proof",
+            "base_ep": 40, "le_amount": 4, "quest_points": 1,
+            "allow_ep_alternative": True, "tags": ["existing"],
+        }
+        self.extra_quests = []
+        now = datetime.now(timezone.utc)
+        self.cycle_ends = {
+            "weekly": (now + timedelta(days=3)).isoformat(),
+            "monthly": (now + timedelta(days=20)).isoformat(),
+        }
+        self.page = self.browser.new_page(viewport={"width": 1200, "height": 850})
+        self.addCleanup(self.page.close)
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.route("**/*", self.route)
+        self.page.goto("http://quests.test/")
+        for css in ("themes.css", "fonts.css", "base.css", "quests.css", "shop.css", "shop-admin.css"):
+            self.page.add_style_tag(path=ROOT / "css" / css)
+        self.page.add_script_tag(content="""
+            window.state = {loggedIn: true, user: {id: '123'}};
+            window.hasQuestManageAccess = () => true;
+            window.showToast = () => {};
+            window.questDraws = [];
+            const fillText = CanvasRenderingContext2D.prototype.fillText;
+            CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+                if (this.canvas.hasAttribute('data-quest-art')) {
+                    window.questDraws.push({text, font: this.font});
+                }
+                return fillText.call(this, text, ...args);
+            };
+        """)
+        for script in ("custom-select.js", "quest-art.js", "quests-admin.js"):
+            self.page.add_script_tag(path=ROOT / "js" / script)
+        self.page.locator("#panel-quests-admin").evaluate("el => el.classList.add('active')")
+        self.page.locator("#qaCreateBtn").wait_for()
+
+    def route(self, route):
+        request = route.request
+        path = urlparse(request.url).path
+        if path == "/":
+            route.fulfill(content_type="text/html", body="<html><head></head><body><section id='panel-quests-admin'></section></body></html>")
+            return
+        if path == "/images/questboard.png":
+            route.fulfill(content_type="image/png", body=(ROOT / "images" / "questboard.png").read_bytes())
+            return
+        if path == "/css/fonts/minecraft.css":
+            route.fulfill(content_type="text/css", body=(ROOT / "css" / "fonts" / "minecraft.css").read_text())
+            return
+        if path in ("/public/fonts/Monocraft-Regular.ttf", "/public/fonts/Monocraft-Bold.ttf"):
+            route.fulfill(content_type="font/ttf", body=(ROOT / path.lstrip("/")).read_bytes())
+            return
+        if path == "/api/upload":
+            self.calls.append((request.method, path, None))
+            route.fulfill(content_type="application/json", body=json.dumps({"url": "/uploads/0123456789abcdef_proof.png"}))
+            return
+        if path.startswith("/api/"):
+            data = request.post_data_json if request.method in ("POST", "PUT") else None
+            self.calls.append((request.method, path, data))
+            if path == "/api/admin/quests/state" and request.method == "GET":
+                response = self.admin_state or {"ok": True}
+            elif path == "/api/admin/quests/users" and self.admin_users is not None:
+                response = {"users": self.admin_users}
+            elif path == "/api/admin/quests" and request.method == "GET":
+                response = {"quests": [self.quest] + self.extra_quests, "metrics": [{"key": "wars", "label": "Wars"}]}
+            elif path == "/api/admin/quests/queue":
+                response = {"pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "First quest",
+                                                "base_ep": 0, "le_amount": 4, "reward_choice": "ep_le",
+                                                "proof_url": "/uploads/0123456789abcdef_proof.png"}],
+                            "le_tickets": [{"id": "ticket", "username": "Bob", "quest_title": "First quest", "le_amount": 4}],
+                            "privilege_approvals": self.approvals}
+            elif path == "/api/admin/quests/players":
+                response = {"players": [{"uuid": "player-a", "username": "Alice", "discord_id": "123", "quest_points": 50,
+                                         "badge": "Gold", "claims": 1, "pending": 1, "history": []},
+                                        {"uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "username": "Bob",
+                                         "quest_points": 3},
+                                        {"uuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "username": "",
+                                         "quest_points": 2}]}
+            elif path == "/api/admin/quests/logs":
+                response = {"logs": []}
+            elif path == "/api/quests/me":
+                response = {"linked": True, "cycle_ends_at": self.cycle_ends,
+                            "quests": [dict(quest, status="active", is_open=True)
+                                       for quest in [self.quest] + self.extra_quests]}
+            else:
+                if path == "/api/admin/quests/first/status":
+                    self.quest["status"] = data["status"]
+                response = {"ok": True}
+            route.fulfill(content_type="application/json", body=json.dumps(response))
+            return
+        route.abort()
+
+    def test_editor_queue_players_and_override(self):
+        page = self.page
+        self.assertEqual(page.locator("#qaTabs .shop-tab").all_text_contents(), ["Quests", "Queue2", "Logs", "Users"])
+        page.locator("[data-qa-status=first] + .cs-trigger").click()
+        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Active").click()
+        page.wait_for_function("document.querySelector('[data-qa-status=first]').value === 'active'")
+        self.assertTrue(any(path == "/api/admin/quests/first/status" and data["status"] == "active"
+                            for method, path, data in self.calls))
+        page.locator("[data-qa-edit='first']").click()
+        page.locator("[data-qa-override='first']").click()
+        page.locator("#qaOverrideDiscord").fill("123")
+        page.locator("#qaOverrideReason").fill("Reason")
+        page.locator("#qaOverrideForm [type=submit]").click()
+        page.locator("#qaCreateBtn").wait_for()
+        self.assertTrue(any(path == "/api/admin/quests/override" and data["quest_id"] == "first"
+                            for method, path, data in self.calls))
+
+        page.locator("#qaCreateBtn").click()
+        page.locator("#qaTitle").fill("New quest")
+        page.locator("#qaTags").fill("testing")
+        page.locator("#qaTags").press("Enter")
+        self.assertEqual(page.locator(".ie-tag-pill").count(), 1)
+        page.locator("#qaMetric + .cs-trigger").click()
+        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Wars").click()
+        page.locator("#qa-metric_target").fill("3")
+        page.locator("[name=once_only] + .settings-toggle-track").click()
+        page.locator("#qaQuestForm [type=submit]").click()
+        page.locator("#qaCreateBtn").wait_for()
+        created = [data for method, path, data in self.calls if method == "POST" and path == "/api/admin/quests"][-1]
+        self.assertEqual((created["tags"], created["metric_key"], created["metric_target"]), (["testing"], "wars", "3"))
+        self.assertTrue(created["once_only"])
+        self.assertTrue({"id", "status", "verification", "ep_per_le", "image_url"}.isdisjoint(created))
+
+        page.locator("[data-qa-tab=queue]").click()
+        self.assertIn("4 LE", page.locator(".sa-q-card").first.inner_text())
+        self.assertNotIn("0 EP", page.locator(".sa-q-card").first.inner_text())
+        self.assertEqual(page.locator(".qa-proof a").get_attribute("href"), "/uploads/0123456789abcdef_proof.png")
+        page.locator("[data-qa-filter=rewards]").click()
+        self.assertEqual(page.locator(".sa-q-card").count(), 1)
+        self.assertIn("Bob", page.locator(".sa-q-card").inner_text())
+        page.locator("[data-qa-tab=users]").click()
+        self.assertEqual(page.locator("[data-qa-player^=aaaaaaaa] .su-tag").inner_text(), "aaaaaaaa…")
+        self.assertEqual(page.locator("[data-qa-player^=bbbbbbbb] .su-username").inner_text(), "bbbbbbbb…")
+        self.assertEqual(page.locator("[data-qa-player^=bbbbbbbb] .su-tag").count(), 0)
+        page.locator("#qaPlayerSearch").fill("Alice")
+        self.assertEqual(page.locator(".su-username").inner_text(), "Alice")
+        self.assertEqual(page.locator(".su-tag").inner_text(), "123")
+        self.assertEqual(page.locator("[data-qa-player=player-a] [data-label=Badge]").inner_text(), "Gold")
+        page.locator("[data-qa-player=player-a]").click()
+        self.assertTrue(page.locator(".su-drawer").is_visible())
+        self.assertEqual(self.errors, [])
+
+    def test_background_badge_permissions_and_maintenance(self):
+        page = self.page
+        self.admin_state = {"can_manage": True, "can_toggle": True, "level": 3,
+                            "settings": {"enabled": True, "board": {}, "admin": {}},
+                            "effective_admin_settings": {}}
+        self.approvals = [{"id": "approval", "discord_id": "456", "username": "Bob",
+                           "requested_level": 1, "previous_level": 0}]
+        self.admin_users = [{"uuid": "discord:456", "discord_id": "456", "username": "Bob",
+                             "rank_level": 0, "default_rank_level": 0}]
+        page.evaluate("""() => {
+            const nav = document.createElement('a');
+            nav.dataset.panel = 'quests-admin';
+            document.body.appendChild(nav);
+            document.querySelector('#panel-quests-admin').classList.remove('active');
+        }""")
+        previous = sum(path == "/api/admin/quests" for _, path, _ in self.calls)
+        page.evaluate("window.preloadQuestAdminBadge()")
+        page.wait_for_function("document.querySelector('[data-panel=quests-admin] .nav-upcoming-badge')?.textContent === '3'")
+        self.assertEqual(sum(path == "/api/admin/quests" for _, path, _ in self.calls), previous)
+        page.locator("#panel-quests-admin").evaluate("el => el.classList.add('active')")
+        page.locator("#qaMaintenance").wait_for()
+        page.locator("[data-qa-tab=queue]").click()
+        page.locator("[data-qa-filter=permissions]").click()
+        page.locator("[data-qa-permission-decision=approve]").click()
+        page.wait_for_function("""() => performance.getEntriesByType('resource').some(
+            entry => entry.name.includes('/privilege-approvals/approval/approve'))""")
+        page.locator("[data-qa-tab=users]").click()
+        page.locator("[data-qa-permissions='discord:456']").click()
+        self.assertEqual(page.locator(".su-perm-chip").count(), 3)
+        page.locator("[data-qa-perm-level='1']").click()
+        page.locator("#qaSavePermission").click()
+        page.locator("#qaPermConfirm").click()
+        page.wait_for_function("""() => performance.getEntriesByType('resource').some(
+            entry => entry.name.includes('/users/456/permissions'))""")
+        page.locator("[data-qa-manage='discord:456']").click()
+        page.locator("[data-qa-ban=board]").click()
+        page.locator("#qaBanReason").fill("Reason")
+        page.locator("#qaBanConfirm").click()
+        page.wait_for_function("""() => performance.getEntriesByType('resource').some(
+            entry => entry.name.includes('/users/456/ban'))""")
+        self.assertTrue(any(path == "/api/admin/quests/users/456/permissions" and data["level"] == 1
+                            for method, path, data in self.calls if data))
+        self.assertTrue(any(path == "/api/admin/quests/users/456/ban" and data["scope"] == "board"
+                            for method, path, data in self.calls if data))
+        page.locator("#qaMaintenance").click()
+        self.assertTrue(page.locator("#qaSaveMaintenance").is_hidden())
+        page.locator("[data-qa-maint-tab=admin]").click()
+        page.locator("[data-qa-setting='admin:show_users_tab'] + .settings-toggle-track").click()
+        self.assertFalse(page.locator("[data-qa-setting='admin:allow_user_edit']").is_checked())
+        self.assertTrue(page.locator("#qaSaveMaintenance").is_visible())
+        page.locator("[data-qa-setting='admin:allow_user_edit'] + .settings-toggle-track").click()
+        self.assertTrue(page.locator("[data-qa-setting='admin:show_users_tab']").is_checked())
+        self.assertTrue(page.locator("#qaSaveMaintenance").is_hidden())
+        page.locator("[data-qa-setting='admin:show_queue_tab'] + .settings-toggle-track").click()
+        page.locator("[data-qa-audience='admin:quest_managers']").click()
+        for width, height in ((1200, 850), (390, 600), (320, 480)):
+            page.set_viewport_size({"width": width, "height": height})
+            page.locator("[data-qa-maint-tab=admin]").click()
+            self.assertTrue(page.locator(".sa-maint-modal").evaluate("""modal => {
+                const rect = modal.getBoundingClientRect();
+                const save = modal.querySelector('#qaSaveMaintenance').getBoundingClientRect();
+                return rect.top >= 0 && rect.bottom <= innerHeight &&
+                    rect.left >= 0 && rect.right <= innerWidth &&
+                    save.top >= 0 && save.bottom <= innerHeight;
+            }"""))
+            scroll = page.locator(".sa-maint-settings-scroll")
+            scroll.evaluate("el => el.scrollTop = el.scrollHeight")
+            page.locator("[data-qa-setting='admin:allow_user_edit']").scroll_into_view_if_needed()
+            dimensions = page.locator("[data-qa-setting='admin:allow_user_edit']").evaluate("""el => {
+                const rect = el.parentElement.getBoundingClientRect();
+                const body = el.closest('.sa-maint-settings-body');
+                const scroll = (getComputedStyle(body).overflowY === 'auto'
+                    ? body : el.closest('.sa-maint-settings-scroll')).getBoundingClientRect();
+                return {top: rect.top, bottom: rect.bottom, scrollTop: scroll.top, scrollBottom: scroll.bottom};
+            }""")
+            self.assertTrue(dimensions["top"] >= dimensions["scrollTop"] - 1 and
+                            dimensions["bottom"] <= dimensions["scrollBottom"] + 1, dimensions)
+        page.locator("[data-qa-maint-tab=board]").click()
+        page.locator("[data-qa-setting='board:show_claims'] + .settings-toggle-track").click()
+        with page.expect_response(lambda response: response.url.endswith("/api/admin/quests/state") and
+                                  response.request.method == "POST"):
+            page.locator("#qaSaveMaintenance").click()
+        page.locator("#qaSaveMaintenance").wait_for(state="hidden")
+        self.assertTrue(page.locator(".sa-maint-modal").is_visible())
+        self.assertTrue(any(path == "/api/admin/quests/state" and data["board"]["show_claims"] is False and
+                            data["admin"]["show_queue_tab"] is False and data["admin"]["allow_queue_actions"] is False and
+                            data["admin"]["affected_user_types"] == ["quest_managers"]
+                            for method, path, data in self.calls if method == "POST" and data))
+        page.evaluate("window.state.loggedIn = false; window.questsAdminOnLogin()")
+        self.assertEqual(page.locator("[data-panel=quests-admin] .nav-upcoming-badge").count(), 0)
+        self.approvals = []
+        self.admin_state = {"can_manage": True, "can_toggle": False, "level": 1,
+                            "settings": {"enabled": False},
+                            "effective_admin_settings": {"show_quests_tab": False, "show_users_tab": False,
+                                                         "allow_queue_actions": False}}
+        page.evaluate("window.state.loggedIn = true; window.questsAdminOnLogin()")
+        page.locator("[data-qa-tab=queue]").wait_for()
+        page.locator("[data-qa-filter=claims]").wait_for()
+        self.assertTrue(page.locator("[data-qa-tab=quests]").is_hidden())
+        self.assertTrue(page.locator("[data-qa-tab=users]").is_hidden())
+        self.assertEqual(page.locator("[data-qa-approve], [data-qa-reject], [data-qa-paid]").count(), 0)
+        self.assertEqual(self.errors, [])
+
+    def test_users_loading_and_shop_style_filters(self):
+        page = self.page
+        self.admin_users = [
+            {"uuid": "bob", "username": "Bob", "discord_id": "456", "aliases": ["FormerBob"],
+             "quest_points": 30, "claims": 1, "pending": 1},
+            {"uuid": "alice", "username": "Alice", "discord_id": "789", "quest_points": 5, "completed": 1},
+        ]
+        page.evaluate("""() => {
+            const fetchUsers = window.fetch;
+            window.fetch = function(input, options) {
+                const url = typeof input === 'string' ? input : input.url;
+                return fetchUsers.call(this, input, options).then(response =>
+                    url === '/api/admin/quests/users'
+                        ? new Promise(resolve => setTimeout(() => resolve(response), 900))
+                        : response);
+            };
+        }""")
+        page.locator("[data-qa-tab=users]").click()
+        self.assertTrue(page.locator("#qaContent .shop-loading .loading-spinner").is_visible())
+        self.assertNotIn("No users found", page.locator("#qaContent").inner_text())
+        page.locator("#qaPlayerSearch").wait_for()
+        self.assertEqual(page.locator(".su-username").all_text_contents(), ["Alice", "Bob"])
+        self.assertEqual(page.locator("#qaPlayerSearch").get_attribute("placeholder"), "Search username…")
+        page.locator("#qaPlayerSearch").fill("formerbob")
+        self.assertEqual(page.locator(".su-username").inner_text(), "Bob")
+        page.locator("#qaPlayerSearch").fill("")
+        page.locator("#qaPlayerActivity").evaluate("""el => {
+            el.value = 'completed'; el.dispatchEvent(new Event('change', {bubbles: true}));
+        }""")
+        self.assertEqual(page.locator(".su-username").inner_text(), "Alice")
+        self.assertEqual(self.errors, [])
+
+    def test_cycle_reset_refreshes_board_without_closing_claim(self):
+        page = self.page
+        self.quest.update(can_claim=True, all_ep_total=100)
+        self.cycle_ends["weekly"] = (datetime.now(timezone.utc) + timedelta(seconds=4)).isoformat()
+        page.evaluate("""() => {
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        page.locator("[data-quest-claim=first]").click()
+        page.locator("#questProofNote").fill("Keep this proof")
+        next_reset = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+        self.cycle_ends["weekly"] = next_reset
+        page.wait_for_function("""(nextReset) =>
+            document.querySelector('#questSummary [data-quest-cycle-end]')?.dataset.questCycleEnd === nextReset
+        """, arg=next_reset, timeout=12000)
+        self.assertEqual(page.locator("#questProofNote").input_value(), "Keep this proof")
+        self.assertGreaterEqual(sum(path == "/api/quests/me" for _, path, _ in self.calls), 2)
+        self.assertEqual(self.errors, [])
+
+    def test_public_board_shows_complete_artwork_with_readable_text(self):
+        self.page.evaluate("""() => {
+            window.state = {loggedIn: true};
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        self.page.add_script_tag(path=ROOT / "js" / "quests.js")
+        self.page.wait_for_function("document.querySelector('#panel-quests .quest-card-image')?.naturalWidth === 700")
+        self.assertEqual(self.page.locator(".quest-art-title").inner_text(), "First quest")
+        self.assertEqual(self.page.locator(".quest-art-requirement").inner_text(), "Complete a task")
+        self.assertTrue(self.page.evaluate("""() => {
+            const art = document.querySelector('.quest-art-button');
+            const image = art.querySelector('img');
+            const imageRect = image.getBoundingClientRect(), artRect = art.getBoundingClientRect();
+            return image.naturalWidth === 700 && image.naturalHeight === 637 &&
+                Math.abs(imageRect.width - artRect.width) < 1 &&
+                Math.abs(imageRect.height - artRect.height) < 1 &&
+                parseFloat(getComputedStyle(art.querySelector('.quest-art-requirement')).fontSize) >= 12;
+        }"""))
+        self.assertEqual(self.errors, [])
+
+    def test_board_filters_claim_controls_and_loading_shell(self):
+        page = self.page
+        self.quest.update(can_claim=True, all_ep_total=100,
+                          ends_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat())
+        long_description = ("A longer quest requirement. " * 18).strip()
+        self.extra_quests.append(dict(self.quest, id="second", title="Second quest with a very long title",
+                                      description=long_description, verification="tracked",
+                                      cadence="monthly", tags=["other <category>"], ends_at=None, once_only=True,
+                                      can_claim=False, block_reason="Progress incomplete.",
+                                      metric_label="Wars <img>", metric_target=5,
+                                      progress={"available": True, "current": 2, "target": 5,
+                                                "ratio": 0.4, "complete": False}))
+        self.extra_quests.extend([
+            dict(self.quest, id="third", title="Third quest", cadence="static", ends_at=None,
+                 can_claim=False, block_reason="Existing claim is pending.",
+                 active_claim={"status": "pending", "created_at": "2026-12-09T14:00:00+00:00"}),
+            dict(self.quest, id="fourth", title="Fourth quest", cadence="static", ends_at=None),
+        ])
+        page.evaluate("""() => {
+            window.state = {loggedIn: false};
+            window.esiSessionPending = true;
+            window.questNow = Date.now();
+            Date.now = () => window.questNow;
+            const realInterval = window.setInterval;
+            window.setInterval = (callback, delay) => {
+                if (delay === 60000) window.questCountdownTick = callback;
+                return realInterval(callback, delay);
+            };
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        self.assertTrue(page.locator("#questBoardContent").is_visible())
+        self.assertEqual(page.locator("#panel-quests .quest-access").count(), 0)
+        page.evaluate("""() => {
+            window.state = {loggedIn: true, user: {id: '123'}};
+            window.esiSessionPending = false;
+            window.questsOnLogin();
+        }""")
+        page.locator("[data-quest-view=first]").wait_for()
+        self.assertEqual(page.locator(".quest-card").count(), 4)
+        self.assertEqual(page.locator("#panel-quests .panel-header").count(), 0)
+        cards = [page.locator(".quest-card").nth(index).bounding_box() for index in range(4)]
+        self.assertGreaterEqual(cards[0]["width"], 265)
+        self.assertLess(cards[0]["width"], 350)
+        self.assertEqual(cards[0]["y"], cards[2]["y"])
+        self.assertGreater(cards[3]["y"], cards[0]["y"])
+        page.set_viewport_size({"width": 1425, "height": 850})
+        cards = [page.locator(".quest-card").nth(index).bounding_box() for index in range(4)]
+        self.assertEqual(cards[0]["y"], cards[3]["y"])
+        self.assertTrue(page.locator(".quest-card").evaluate_all("""cards => cards.every(card => {
+            const body = card.querySelector('.quest-card-body');
+            const action = card.querySelector('.quest-card-action');
+            const gap = card.getBoundingClientRect().bottom - action.getBoundingClientRect().bottom;
+            return Math.abs(gap - parseFloat(getComputedStyle(body).paddingBottom) -
+                parseFloat(getComputedStyle(card).borderBottomWidth)) < 1;
+        })"""))
+        self.assertEqual(page.locator(".quest-card h2, .quest-card .quest-reward, .quest-card .quest-tags").count(), 0)
+        self.assertIn("Ends ", page.locator(".quest-card").first.locator(".quest-schedule").inner_text())
+        countdowns = page.locator("#questSummary .bal-cycle-value")
+        self.assertEqual(countdowns.count(), 2)
+        self.assertEqual(countdowns.first.get_attribute("data-quest-cycle-end"), self.cycle_ends["weekly"])
+        previous_countdown = countdowns.first.inner_text()
+        page.evaluate("window.questNow += 60000; window.questCountdownTick()")
+        self.assertNotEqual(countdowns.first.inner_text(), previous_countdown)
+        page.locator("#questSearch").fill("No matching quest")
+        empty = page.locator("#questBoardContent .shop-empty")
+        self.assertEqual(empty.inner_text(), "No quests match these filters.")
+        for width in (1425, 390):
+            page.set_viewport_size({"width": width, "height": 850})
+            empty_box = empty.bounding_box()
+            content_box = page.locator("#questBoardContent").bounding_box()
+            self.assertAlmostEqual(empty_box["x"] + empty_box["width"] / 2,
+                                   content_box["x"] + content_box["width"] / 2, delta=1)
+            self.assertEqual(empty.evaluate("el => getComputedStyle(el).textAlign"), "center")
+        page.set_viewport_size({"width": 1425, "height": 850})
+        page.locator("#questSearch").fill("Second")
+        self.assertEqual(page.locator(".quest-card").count(), 1)
+        self.assertIn("Second quest", page.locator("[data-quest-view=second]").get_attribute("aria-label"))
+        self.assertTrue(page.locator("[data-quest-view=second] .quest-art-copy").evaluate("""el => {
+            const bounds = el.getBoundingClientRect();
+            const children = Array.from(el.children).map(child => child.getBoundingClientRect());
+            return children.every((child, index) =>
+                child.bottom <= bounds.bottom + 1 && (!index || child.top >= children[index - 1].bottom));
+        }"""))
+        page.set_viewport_size({"width": 240, "height": 844})
+        self.assertTrue(page.locator("[data-quest-view=second] .quest-art-copy").evaluate("""el => {
+            const bounds = el.getBoundingClientRect();
+            const requirement = el.querySelector('.quest-art-requirement');
+            const reward = el.querySelector('.quest-art-rewards').getBoundingClientRect();
+            return parseFloat(getComputedStyle(requirement).fontSize) >= 12 &&
+                getComputedStyle(requirement).webkitLineClamp === '1' && reward.bottom <= bounds.bottom + 1;
+        }"""))
+        page.locator("[data-quest-view=second]").click()
+        self.assertEqual(page.locator(".quest-art-modal .quest-art-description").inner_text(), long_description)
+        details = page.locator(".quest-art-modal")
+        for text in ("In progress", "Progress incomplete.", "automatically", "2 / 5",
+                     "All EP option", "100 EP", "Quest points", "Can only be completed once.",
+                     "monthly cycle resets", "other <category>", "Wars <img>"):
+            self.assertIn(text, details.inner_text())
+        self.assertEqual(details.locator("img, category").count(), 0)
+        self.assertEqual(page.locator("#questDetailsClaim").count(), 0)
+        self.assertTrue(details.locator("canvas").is_hidden())
+        details.locator("summary").click()
+        self.assertTrue(details.locator("canvas").is_visible())
+        page.locator("#questArtClose").click()
+        page.set_viewport_size({"width": 1425, "height": 850})
+        page.locator("#questSearch").fill("")
+        page.locator("[data-quest-filter=monthly]").click()
+        self.assertEqual(page.locator(".quest-card").count(), 1)
+        page.locator("[data-quest-filter=all]").click()
+        page.locator("[data-quest-view=third]").click()
+        self.assertIn("pending", page.locator(".quest-art-modal").inner_text())
+        self.assertIn("9 Dec 2026", page.locator(".quest-art-modal").inner_text())
+        self.assertEqual(page.locator("#questDetailsClaim").count(), 0)
+        page.locator("#questArtClose").click()
+        page.locator("[data-quest-view=first]").click()
+        self.assertEqual(page.locator(".quest-art-modal .quest-art-description").inner_text(), "Complete a task")
+        self.assertIn("staff to review", page.locator(".quest-art-modal").inner_text())
+        self.assertIn("Ends", page.locator(".quest-art-modal").inner_text())
+        page.locator("#questDetailsClaim").click()
+        self.assertEqual(page.locator(".quest-choice").count(), 2)
+        page.locator(".quest-choice").nth(1).click()
+        self.assertTrue(page.locator("[name=rewardChoice][value=all_ep]").is_checked())
+        page.locator("#questProofFile").set_input_files(
+            {"name": "proof.png", "mimeType": "image/png", "buffer": b"test"}
+        )
+        self.assertEqual(page.locator("#questProofFileName").inner_text(), "proof.png")
+        self.assertEqual(page.locator("#questProofNote").evaluate("el => getComputedStyle(el).resize"), "vertical")
+        page.locator("#questProofNote").fill("Unfinished proof")
+        page.evaluate("window.loadQuestBoard()")
+        page.wait_for_timeout(300)
+        self.assertEqual(page.locator("#questProofNote").input_value(), "Unfinished proof")
+        self.assertEqual(page.locator("#panel-quests .quest-access").count(), 0)
+        page.locator("#questClaimForm [type=submit]").click()
+        page.locator("#questClaimBackdrop.open").wait_for(state="hidden")
+        self.assertTrue(any(path == "/api/quests/first/claim" and data["proof_url"] == "/uploads/0123456789abcdef_proof.png"
+                            and data["reward_choice"] == "all_ep" for method, path, data in self.calls))
+        page.set_viewport_size({"width": 390, "height": 844})
+        art = page.locator("[data-quest-view=first]")
+        self.assertAlmostEqual(art.locator("img").bounding_box()["width"], art.bounding_box()["width"], delta=1)
+        self.assertGreaterEqual(float(art.locator(".quest-art-requirement").evaluate(
+            "el => parseFloat(getComputedStyle(el).fontSize)")), 12)
+        self.assertTrue(page.evaluate("""() => {
+            const panel = document.querySelector('#panel-quests');
+            return panel.scrollWidth <= panel.clientWidth;
+        }"""))
+        self.assertEqual(page.locator("#questSummary .bal-cycle-value:visible").count(), 2)
+        page.locator("#questFilterToggle").click()
+        self.assertEqual(page.locator("#questFilterToggle").get_attribute("aria-expanded"), "true")
+        self.assertEqual(self.errors, [])
+
+    def test_reorder_controls_and_log_filters(self):
+        page = self.page
+        page.locator("[data-qa-status=first] + .cs-trigger").wait_for()
+        self.assertTrue(page.locator("[data-qa-quest-row=first]").evaluate("""row => {
+            const cells = Array.from(row.children);
+            return cells.length === 8 && cells.every(cell =>
+                Math.abs(cell.getBoundingClientRect().top - cells[0].getBoundingClientRect().top) < 40);
+        }"""))
+        self.assertTrue(page.locator("[data-qa-quest-row=first]").evaluate("""row => {
+            const cells = Array.from(row.children).map(cell => cell.getBoundingClientRect());
+            return cells.every((cell, index) => !index || cells[index - 1].right <= cell.left + 1);
+        }"""))
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(page.locator("[data-qa-quest-row=first]").evaluate("""row => {
+            const cells = Array.from(row.children), bounds = row.getBoundingClientRect();
+            return getComputedStyle(row).display === 'block' && cells.every(cell =>
+                cell.getBoundingClientRect().left >= bounds.left &&
+                cell.getBoundingClientRect().right <= bounds.right + 1);
+        }"""))
+        page.set_viewport_size({"width": 1200, "height": 850})
+        self.extra_quests.append(dict(self.quest, id="second", title="Second quest"))
+        page.locator("[data-qa-status=first]").evaluate("""el => {
+            el.value = 'active';
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+        }""")
+        page.locator("[data-qa-quest-row=second]").wait_for()
+        self.assertEqual(page.locator("[data-qa-move]").count(), 0)
+        self.assertEqual(page.locator("[data-qa-quest-row=first] .sa-actions-cell button").all_text_contents(), ["Edit", "Delete"])
+        page.locator("[data-qa-quest-row=second] .sa-grip").drag_to(page.locator("[data-qa-quest-row=first] .sa-grip"))
+        page.wait_for_function("""() => performance.getEntriesByType('resource').some(
+            entry => entry.name.includes('/api/admin/quests/reorder'))""")
+        self.assertTrue(any(path == "/api/admin/quests/reorder" and data["ordered_ids"] == ["second", "first"]
+                            for method, path, data in self.calls))
+        page.locator("[data-qa-tab=logs]").click()
+        page.locator("#qaLogView").evaluate("""el => {
+            el.value = 'changes';
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+        }""")
+        page.wait_for_function("document.querySelector('#qaLogAction option[value=quests_reordered]')")
+        page.locator("#qaLogActor").fill("Manager")
+        page.locator("#qaLogSearch").click()
+        self.assertEqual(self.errors, [])
+
+    def test_artwork_fits_and_reacts_to_custom_appearance(self):
+        page = self.page
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.locator("#qaCreateBtn").click()
+        page.locator("#qaTitle").fill("A very long quest title " * 3)
+        page.locator("#qaDescription").fill(("A requirement with words and line breaks.\n" * 12)[:500])
+        page.wait_for_function("document.querySelector('.qa-art-preview').width === 700")
+        self.assertTrue(page.evaluate("""() => {
+            const faces = Array.from(document.fonts).filter(face => face.family === 'Monocraft');
+            return faces.some(face => face.weight === '400' && face.status === 'loaded') &&
+                   faces.some(face => face.weight === '700' && face.status === 'loaded') &&
+                   window.questDraws.length > 0 &&
+                   window.questDraws.every(draw => draw.font.includes('Monocraft'));
+        }"""))
+        self.assertTrue(page.evaluate("window.questDraws.some(draw => draw.text.includes('quest board'))"))
+        self.assertFalse(page.evaluate("window.questDraws.some(draw => draw.text.includes('in this post'))"))
+        self.assertTrue(page.locator("#qaStaticSchedule").is_hidden())
+        page.locator("#qaCadence + .cs-trigger").click()
+        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Static").click()
+        for selector in ("#qaStart", "#qaEnd"):
+            bounds = page.locator(selector).bounding_box()
+            self.assertGreaterEqual(bounds["x"], 0)
+            self.assertLessEqual(bounds["x"] + bounds["width"], 390)
+        self.load_background()
+        self.assertTrue(page.evaluate("""() => {
+            const canvas = document.querySelector('.qa-art-preview');
+            const original = document.createElement('canvas');
+            original.width = 700; original.height = 637;
+            original.getContext('2d').drawImage(document.querySelector('#background-test'), 0, 0);
+            const a = canvas.getContext('2d').getImageData(0, 0, 700, 637).data;
+            const b = original.getContext('2d').getImageData(0, 0, 700, 637).data;
+            const areas = [[180,105,340,42],[180,158,340,24],[190,183,320,76],
+                           [190,270,320,44],[180,327,340,24],[180,352,340,38]];
+            let changed = 0;
+            for (let y = 0; y < 637; y++) for (let x = 0; x < 700; x++) {
+                const i = (y * 700 + x) * 4;
+                if (a[i] === b[i] && a[i+1] === b[i+1] && a[i+2] === b[i+2] && a[i+3] === b[i+3]) continue;
+                changed++;
+                if (!areas.some(([left,top,width,height]) => x >= left && x < left + width && y >= top && y < top + height)) return false;
+            }
+            return changed > 0;
+        }"""))
+        previous = page.locator(".qa-art-preview").evaluate("el => el._questArtVersion")
+        page.evaluate("""() => {
+            document.documentElement.dataset.font = 'custom';
+            const style = document.createElement('style');
+            style.id = 'esi-custom-font-style';
+            style.textContent = 'html[data-font="custom"] { --font-heading: monospace; --font-body: monospace; }';
+            document.head.appendChild(style);
+        }""")
+        page.wait_for_function("(version) => document.querySelector('.qa-art-preview')._questArtVersion > version", arg=previous)
+        page.wait_for_function("getComputedStyle(document.querySelector('.qa-art-preview')).getPropertyValue('--font-body').trim() === 'monospace'")
+        page.wait_for_timeout(100)
+        image_before = page.locator(".qa-art-preview").evaluate("el => el.toDataURL()")
+        previous = page.locator(".qa-art-preview").evaluate("el => el._questArtVersion")
+        page.evaluate("""() => {
+            document.querySelector('#esi-custom-font-style').textContent =
+                'html[data-font="custom"] { --font-heading: serif; --font-body: serif; }';
+        }""")
+        page.wait_for_function("(version) => document.querySelector('.qa-art-preview')._questArtVersion > version", arg=previous)
+        page.wait_for_timeout(100)
+        self.assertEqual(page.locator(".qa-art-preview").evaluate("el => el.toDataURL()"), image_before)
+        previous = page.locator(".qa-art-preview").evaluate("el => el._questArtVersion")
+        page.evaluate("""() => {
+            const style = document.createElement('style');
+            style.id = 'esi-custom-theme-style';
+            style.textContent = 'html[data-font="custom"] { --green-deep: #850000; }';
+            document.head.appendChild(style);
+        }""")
+        page.wait_for_function("(version) => document.querySelector('.qa-art-preview')._questArtVersion > version", arg=previous)
+        page.wait_for_function("(image) => document.querySelector('.qa-art-preview').toDataURL() !== image", arg=image_before)
+        self.assertEqual(self.errors, [])
+
+    def test_zero_rewards_are_hidden_in_artwork_and_claims(self):
+        page = self.page
+        page.evaluate("""() => {
+            window.state = {loggedIn: true};
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        self.quest.update(can_claim=True, all_ep_total=100, quest_points=0)
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        for ep, le, expected in ((40, 4, "40 EP + 4 LE"), (0, 4, "4 LE"),
+                                 (40, 0, "40 EP"), (0, 0, "No rewards")):
+            with self.subTest(ep=ep, le=le):
+                self.quest.update(base_ep=ep, le_amount=le, all_ep_total=ep + le * 15)
+                page.evaluate("window.loadQuestBoard()")
+                page.wait_for_function("""(text) =>
+                    document.querySelector('#panel-quests .quest-art-rewards')?.textContent === text
+                """, arg=expected.replace(" + ", " & "))
+                page.locator("[data-quest-claim=first]").click()
+                self.assertEqual(page.locator(".quest-choice strong").first.inner_text(), expected)
+                self.assertNotRegex(page.locator("#questClaimForm").inner_text(), r"\b0 (?:EP|LE)\b")
+                page.locator("#questClaimClose").click()
+                page.locator("[data-quest-view=first]").click()
+                details = page.locator(".quest-art-modal")
+                self.assertIn(expected, details.inner_text())
+                self.assertEqual(details.locator(".quest-detail-item").filter(has_text="Quest points").locator("dd").inner_text(), "0")
+                self.assertEqual("All EP option" in details.inner_text(), bool(le))
+                self.assertEqual("LE is collected" in details.inner_text(), bool(le))
+                page.locator("#questArtClose").click()
+                page.evaluate("window.questDraws = []")
+                page.evaluate("""(quest) => {
+                    const canvas = document.createElement('canvas');
+                    canvas.dataset.questArt = 'reward-test';
+                    canvas.hidden = true;
+                    document.body.appendChild(canvas);
+                    window.QuestArt.render(canvas, quest);
+                }""",
+                    {"base_ep": ep, "le_amount": le, "title": "Test"})
+                art_reward = "No rewards" if not ep and not le else ("4 LE" if not ep else "40 EP")
+                page.wait_for_function("(text) => window.questDraws.some(draw => draw.text === text)", arg=art_reward)
+                draws = page.evaluate("window.questDraws.map(draw => draw.text)")
+                self.assertNotIn("0 EP", draws)
+                self.assertNotIn("0 LE", draws)
+                page.locator("[data-quest-art=reward-test]").evaluate("el => el.remove()")
+                page.locator("[data-qa-status=first]").evaluate("""el => {
+                    el.value = 'active';
+                    el.dispatchEvent(new Event('change', {bubbles: true}));
+                }""")
+                page.wait_for_function("(text) => document.querySelector('.qa-quest-table [data-label=Rewards]')?.textContent.startsWith(text)", arg=expected)
+                page.locator("[data-qa-edit=first]").click()
+                page.locator("[data-qa-override=first]").click()
+                self.assertEqual(page.locator("#qaOverrideReward option").first.inner_text(), expected)
+                self.assertEqual(page.locator("#qaOverrideReward option").count(), 2 if le else 1)
+                page.locator("[data-qa-modal-close]").first.click()
+        self.assertEqual(self.errors, [])
+
+    def test_manage_quests_reload_keeps_the_same_panel_and_shell(self):
+        page = self.browser.new_page(viewport={"width": 1200, "height": 850})
+        self.addCleanup(page.close)
+        errors = []
+        requests = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        user = {"id": "123", "username": "Manager", "roles": ["quest-role"]}
+        session = {"loggedIn": True, "denied": False}
+
+        def route(route):
+            path = urlparse(route.request.url).path
+            if path in ("/quests/manage", "/quests", "/shop/admin"):
+                route.fulfill(content_type="text/html", body=(ROOT / "index.html").read_text(encoding="utf-8"))
+                return
+            if path.startswith("/api/") or path.startswith("/auth/"):
+                requests.append(path)
+                if path in ("/auth/session", "/auth/refresh"):
+                    data = {"loggedIn": session["loggedIn"], "user": user}
+                elif path == "/api/config":
+                    data = {"permissions": {"questManageAccess": ["quest-role"]}}
+                elif path == "/api/admin/quests/state" and session.get("owner"):
+                    data = {"can_manage": True, "can_toggle": True, "level": 3,
+                            "settings": {"enabled": True}, "effective_admin_settings": {}}
+                elif path == "/api/admin/quests":
+                    data = {"error": "Quest access denied"} if session["denied"] else {"quests": [self.quest], "metrics": []}
+                elif path == "/api/admin/quests/queue":
+                    data = {"pending_claims": [], "le_tickets": []}
+                elif path == "/api/admin/quests/players":
+                    data = {"players": []}
+                elif path == "/api/admin/quests/logs":
+                    data = {"logs": []}
+                elif path == "/api/quests/me":
+                    data = {"linked": True, "cycle_ends_at": self.cycle_ends,
+                            "quests": [dict(self.quest, id=quest_id, status="active", is_open=True, can_claim=True)
+                                       for quest_id in ("first", "second", "third", "fourth")]}
+                else:
+                    data = {}
+                status = 403 if path == "/api/admin/quests" and session["denied"] else 200
+                route.fulfill(status=status, content_type="application/json", body=json.dumps(data))
+                return
+            file = ROOT / path.lstrip("/")
+            if path.startswith(("/assets/", "/js/", "/css/", "/public/", "/images/")) and file.is_file():
+                content_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+                route.fulfill(content_type=content_type, body=file.read_bytes())
+                return
+            route.abort()
+
+        page.route("**/*", route)
+        page.add_init_script("""(() => {
+            if (!location.search.includes('uncached')) {
+                localStorage.setItem('esi_user', JSON.stringify({
+                    id: '123', username: 'Manager', roles: ['quest-role']
+                }));
+                localStorage.setItem('esi_nav_cache', JSON.stringify({questsAdmin: true, manage: true}));
+            } else {
+                localStorage.removeItem('esi_user');
+            }
+            const originalFetch = window.fetch;
+            window.fetch = function (input, options) {
+                const url = typeof input === 'string' ? input : input.url;
+                const delay = url === '/api/config' ? 1200 :
+                    (url === '/auth/session' || url === '/auth/refresh' ? 600 :
+                    (location.search.includes('owner') && url === '/api/admin/quests/state' ? 1800 :
+                    (url === '/api/admin/quests' ? 350 : 0)));
+                return originalFetch.call(this, input, options).then(response =>
+                    new Promise(resolve => setTimeout(() => resolve(response), delay)));
+            };
+            window.startupState = {publicActive: false, otherVisible: false, accessBox: false};
+            window.publicGateDuringSession = false;
+            function sample() {
+                const admin = document.querySelector('#panel-quests-admin');
+                const publicPanel = document.querySelector('#panel-quests.active');
+                if (publicPanel && window.esiSessionPending && publicPanel.querySelector('.quest-access, .auth-gate')) {
+                    window.publicGateDuringSession = true;
+                }
+                if (document.querySelector('#panel-quests.active')) window.startupState.publicActive = true;
+                if (Array.from(document.querySelectorAll('.panel')).some(panel =>
+                    panel !== admin && panel.getClientRects().length && getComputedStyle(panel).visibility !== 'hidden')) {
+                    window.startupState.otherVisible = true;
+                }
+                if (admin && admin.classList.contains('active') && admin.querySelector('.quest-access, .auth-gate')) {
+                    window.startupState.accessBox = true;
+                }
+                requestAnimationFrame(sample);
+            }
+            requestAnimationFrame(sample);
+        })();""")
+        page.goto("http://quests.test/quests/manage")
+        page.locator("#qaCreateBtn").wait_for()
+        page.wait_for_function("window.hasQuestManageAccess && window.hasQuestManageAccess()")
+        page.wait_for_timeout(1000)
+        self.assertEqual(page.evaluate("window.startupState"), {"publicActive": False, "otherVisible": False, "accessBox": False})
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-quests-admin")
+        self.assertNotIn("/api/quests/me", requests)
+        self.assertEqual(requests.count("/api/admin/quests"), 1)
+        page.set_viewport_size({"width": 1680, "height": 850})
+        row = page.locator("[data-qa-quest-row=first]")
+        self.assertEqual(row.evaluate("el => getComputedStyle(el).display"), "grid")
+        self.assertTrue(row.evaluate("""row => {
+            const cells = Array.from(row.children);
+            return cells.every((cell, index) => {
+                const bounds = cell.getBoundingClientRect();
+                const next = cells[index + 1]?.getBoundingClientRect();
+                return (!next || bounds.right <= next.left + 1) &&
+                    Array.from(cell.children).every(child => child.getBoundingClientRect().right <= bounds.right + 1);
+            });
+        }"""))
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertEqual(row.evaluate("el => getComputedStyle(el).display"), "block")
+        self.assertTrue(row.evaluate("""row => {
+            const bounds = row.getBoundingClientRect();
+            return Array.from(row.children).every(cell =>
+                cell.getBoundingClientRect().left >= bounds.left && cell.getBoundingClientRect().right <= bounds.right + 1);
+        }"""))
+        page.set_viewport_size({"width": 1200, "height": 850})
+
+        page.locator("#qaCreateBtn").click()
+        page.locator("#qaTitle").fill("Unfinished edit")
+        page.evaluate("""() => {
+            window.initialQuestHeader = document.querySelector('#panel-quests-admin .panel-header');
+            window.questsAdminOnLogin();
+        }""")
+        page.wait_for_timeout(100)
+        self.assertEqual(page.locator("#qaTitle").input_value(), "Unfinished edit")
+        self.assertTrue(page.evaluate("window.initialQuestHeader === document.querySelector('#panel-quests-admin .panel-header')"))
+        page.locator("[data-qa-modal-close]").first.click()
+
+        page.locator('[data-panel="quests"]').click()
+        self.assertEqual(urlparse(page.url).path, "/quests")
+        page.locator('[data-panel="quests-admin"]').click()
+        self.assertEqual(urlparse(page.url).path, "/quests/manage")
+        page.go_back()
+        self.assertEqual(urlparse(page.url).path, "/quests")
+        self.assertTrue(page.locator("#panel-quests").evaluate("el => el.classList.contains('active')"))
+        page.go_back()
+        self.assertEqual(urlparse(page.url).path, "/quests/manage")
+        self.assertTrue(page.locator("#panel-quests-admin").evaluate("el => el.classList.contains('active')"))
+        page.go_forward()
+        self.assertEqual(urlparse(page.url).path, "/quests")
+        self.assertTrue(page.locator("#panel-quests").evaluate("el => el.classList.contains('active')"))
+        page.go_forward()
+        self.assertEqual(urlparse(page.url).path, "/quests/manage")
+        self.assertTrue(page.locator("#panel-quests-admin").evaluate("el => el.classList.contains('active')"))
+        page.reload()
+        page.locator("#qaCreateBtn").wait_for()
+        page.wait_for_function("window.hasQuestManageAccess && window.hasQuestManageAccess()")
+        self.assertEqual(page.evaluate("window.startupState"), {"publicActive": False, "otherVisible": False, "accessBox": False})
+
+        page.goto("http://quests.test/quests/manage?tab=users&source=keep")
+        page.locator("#qaPlayerSearch").wait_for()
+        self.assertTrue(page.locator("[data-qa-tab=users]").evaluate("el => el.classList.contains('active')"))
+        page.reload()
+        page.locator("#qaPlayerSearch").wait_for()
+        self.assertEqual(parse_qs(urlparse(page.url).query), {"tab": ["users"], "source": ["keep"]})
+        page.locator("[data-qa-tab=queue]").click()
+        self.assertEqual(parse_qs(urlparse(page.url).query), {"tab": ["queue"], "source": ["keep"]})
+        page.locator('[data-panel="quests"]').click()
+        page.go_back()
+        page.locator("[data-qa-filter=claims]").wait_for()
+        self.assertTrue(page.locator("[data-qa-tab=queue]").evaluate("el => el.classList.contains('active')"))
+
+        page.evaluate("localStorage.removeItem('esi_user')")
+        page.goto("http://quests.test/quests/manage?uncached")
+        page.locator("#qaCreateBtn").wait_for()
+        self.assertEqual(page.evaluate("window.startupState"), {"publicActive": False, "otherVisible": False, "accessBox": False})
+
+        user["roles"] = []
+        session["owner"] = True
+        page.goto("http://quests.test/quests/manage?uncached&owner")
+        page.locator("#qaMaintenance").wait_for()
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-quests-admin")
+        self.assertTrue(page.locator("#questsAdminNavItem").is_visible())
+        self.assertEqual(page.evaluate("window.startupState"), {"publicActive": False, "otherVisible": False, "accessBox": False})
+        page.set_viewport_size({"width": 320, "height": 480})
+        page.locator("#qaMaintenance").click()
+        page.locator("[data-qa-maint-tab=admin]").click()
+        control = page.locator("[data-qa-setting='admin:allow_user_edit']")
+        control.scroll_into_view_if_needed()
+        self.assertTrue(control.evaluate("""el => {
+            const rect = el.parentElement.getBoundingClientRect();
+            const body = el.closest('.sa-maint-settings-body').getBoundingClientRect();
+            return rect.top >= body.top - 1 && rect.bottom <= body.bottom + 1;
+        }"""))
+        page.locator("[data-qa-modal-close]").first.click()
+        page.set_viewport_size({"width": 1200, "height": 850})
+        user["roles"] = ["quest-role"]
+        session["owner"] = False
+
+        session["loggedIn"] = False
+        page.evaluate("localStorage.removeItem('esi_user')")
+        page.goto("http://quests.test/quests/manage?uncached")
+        page.locator("#panel-quests-admin .auth-gate").wait_for()
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-quests-admin")
+
+        session.update(loggedIn=True, denied=True)
+        page.goto("http://quests.test/quests/manage?uncached")
+        page.locator("#qaContent .shop-empty").wait_for()
+        self.assertIn("Quest access denied", page.locator("#qaContent").inner_text())
+        self.assertTrue(page.locator("#qaTabs").is_visible())
+
+        session.update(loggedIn=True, denied=False)
+        page.goto("http://quests.test/quests?uncached")
+        page.locator("#questSearch").wait_for()
+        self.assertFalse(page.evaluate("window.publicGateDuringSession"))
+        self.assertEqual(page.locator(".panel.active").get_attribute("id"), "panel-quests")
+        self.assertTrue(page.locator('link[href^="/css/quests.css"]').count())
+        page.wait_for_function("document.querySelector('#panel-quests .quest-card-image')?.naturalWidth === 700")
+        self.assertGreaterEqual(page.locator("[data-quest-view=first]").bounding_box()["width"], 265)
+        self.assertEqual(page.locator("#panel-quests .panel-header").count(), 0)
+        for width, count in ((1680, 3), (1920, 4)):
+            page.set_viewport_size({"width": width, "height": 850})
+            page.wait_for_function("""(count) => {
+                const cards = Array.from(document.querySelectorAll('#panel-quests .quest-card'));
+                return cards.length >= count &&
+                    cards[0].getBoundingClientRect().top === cards[count - 1].getBoundingClientRect().top;
+            }""", arg=count)
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_function("""() => {
+            const art = document.querySelector('[data-quest-view=first]');
+            return art && getComputedStyle(document.querySelector('.content-area')).marginLeft === '0px' &&
+                art.getBoundingClientRect().width > 300 &&
+                Math.abs(art.querySelector('img').getBoundingClientRect().width - art.getBoundingClientRect().width) < 1;
+        }""")
+        self.assertTrue(page.evaluate("""() => {
+            const panel = document.querySelector('#panel-quests');
+            return panel.scrollWidth <= panel.clientWidth;
+        }"""))
+        self.assertEqual(page.locator("#questSummary .bal-cycle-value:visible").count(), 2)
+
+        session["loggedIn"] = False
+        page.goto("http://quests.test/quests?uncached")
+        page.locator("#questLoginBtn").wait_for()
+        self.assertFalse(page.evaluate("window.publicGateDuringSession"))
+        self.assertEqual(errors, [])
+
+    def load_background(self):
+        self.page.evaluate("""() => {
+            const img = document.createElement('img');
+            img.id = 'background-test';
+            img.src = '/images/questboard.png';
+            document.body.appendChild(img);
+        }""")
+        self.page.wait_for_function("document.querySelector('#background-test').complete && document.querySelector('#background-test').naturalWidth > 0")
+
+
+if __name__ == "__main__":
+    unittest.main()

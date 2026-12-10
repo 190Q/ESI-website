@@ -62,7 +62,7 @@ _USERS_CACHE_TTL: float    = 60.0   # seconds
 _users_cache_lock          = threading.Lock()
 _users_cache: dict         = {"data": None, "ts": 0.0}
 
-def _load_current_guild_members() -> tuple[set[str], set[str]]:
+def _load_current_guild_members(*, require_guild_prefix: bool = False) -> tuple[set[str], set[str]]:
     """Return (uuid_set, username_set) for current ESI guild members."""
     latest_db = _get_latest_api_db()
     if not latest_db:
@@ -77,6 +77,8 @@ def _load_current_guild_members() -> tuple[set[str], set[str]]:
                 "WHERE UPPER(COALESCE(guild_prefix, '')) = 'ESI'"
             ).fetchall()
         except sqlite3.OperationalError:
+            if require_guild_prefix:
+                return set(), set()
             # Older snapshots may not have guild_prefix; fall back to all rows.
             rows = conn.execute(
                 "SELECT username, uuid FROM player_stats"
@@ -97,6 +99,64 @@ def _load_current_guild_members() -> tuple[set[str], set[str]]:
         if uname:
             member_usernames.add(uname)
     return member_uuids, member_usernames
+
+
+def _load_player_identity_maps(*, guild_only: bool = True) -> tuple[dict, dict, dict, dict]:
+    uuid_to_discord: dict = {}
+    uuid_to_username: dict = {}
+    uuid_to_latest_username: dict = {}
+    uuid_aliases: dict = {}
+    try:
+        matches = _cfg_load_json(_USERNAME_MATCHES_JSON) or {}
+        for did, entry in matches.items():
+            if isinstance(entry, dict):
+                u = entry.get("uuid")
+                if u:
+                    u_norm = u.strip().lower()
+                    uuid_to_discord[u] = did
+                    uuid_to_discord[u_norm] = did
+                    uname = entry.get("username")
+                    if uname:
+                        uuid_to_username[u] = uname
+                        uuid_to_username[u_norm] = uname
+                        uuid_aliases.setdefault(u_norm, set()).add(uname)
+    except Exception:
+        pass
+
+    latest_db = _get_latest_api_db()
+    if latest_db:
+        conn = None
+        try:
+            conn = sqlite3.connect(latest_db, timeout=5)
+            query = "SELECT uuid, username FROM player_stats"
+            if guild_only:
+                query += " WHERE UPPER(COALESCE(guild_prefix, '')) = 'ESI'"
+            for uuid, username in conn.execute(query).fetchall():
+                if uuid and username:
+                    u_norm = uuid.strip().lower()
+                    uuid_to_latest_username[u_norm] = username
+                    uuid_aliases.setdefault(u_norm, set()).add(username)
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+
+    if os.path.isfile(_POINTS_DB):
+        conn = None
+        try:
+            conn = sqlite3.connect(_POINTS_DB, timeout=5)
+            for uuid, username in conn.execute(
+                "SELECT DISTINCT uuid, username FROM esi_points WHERE uuid IS NOT NULL"
+            ).fetchall():
+                if uuid and username:
+                    uuid_aliases.setdefault(uuid.strip().lower(), set()).add(username)
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+    return uuid_to_discord, uuid_to_username, uuid_to_latest_username, uuid_aliases
 
 
 def _invalidate_users_cache() -> None:
@@ -2085,55 +2145,7 @@ def _admin_get_users_uncached() -> list:
     except sqlite3.Error:
         return []
 
-    # Build reverse UUID -> Discord ID + username maps from username_matches.json
-    try:
-        matches = _cfg_load_json(_USERNAME_MATCHES_JSON) or {}
-        uuid_to_discord: dict  = {}
-        uuid_to_username: dict = {}
-        uuid_aliases: dict = {}
-        for did, entry in matches.items():
-            if isinstance(entry, dict):
-                u = entry.get("uuid")
-                if u:
-                    u_norm = u.strip().lower()
-                    uuid_to_discord[u]  = did
-                    uuid_to_discord[u_norm] = did
-                    uname = entry.get("username")
-                    if uname:
-                        uuid_to_username[u] = uname
-                        uuid_to_username[u_norm] = uname
-                        uuid_aliases.setdefault(u_norm, set()).add(uname)
-    except Exception:
-        uuid_to_discord  = {}
-        uuid_to_username = {}
-        uuid_aliases     = {}
-
-    # Load latest guild members and map UUID -> current username
-    uuid_to_latest_username: dict = {}
-    latest_db = _get_latest_api_db()
-    if latest_db:
-        try:
-            conn_l = sqlite3.connect(latest_db, timeout=5)
-            for r in conn_l.execute("SELECT uuid, username FROM player_stats WHERE UPPER(COALESCE(guild_prefix, '')) = 'ESI'").fetchall():
-                if r[0] and r[1]:
-                    u_norm = r[0].strip().lower()
-                    uuid_to_latest_username[u_norm] = r[1]
-                    uuid_aliases.setdefault(u_norm, set()).add(r[1])
-            conn_l.close()
-        except Exception:
-            pass
-
-    # pull historical usernames from esi_points.db for aliases
-    if os.path.isfile(_POINTS_DB):
-        try:
-            conn_p = sqlite3.connect(_POINTS_DB, timeout=5)
-            for r in conn_p.execute("SELECT DISTINCT uuid, username FROM esi_points WHERE uuid IS NOT NULL").fetchall():
-                if r[0] and r[1]:
-                    u_norm = r[0].strip().lower()
-                    uuid_aliases.setdefault(u_norm, set()).add(r[1])
-            conn_p.close()
-        except Exception:
-            pass
+    uuid_to_discord, uuid_to_username, uuid_to_latest_username, uuid_aliases = _load_player_identity_maps()
 
     guild_member_uuids, guild_member_usernames = _load_current_guild_members()
 
@@ -2766,7 +2778,16 @@ def _get_all_user_notes() -> dict:
         return {}
 
 # EP adjustment system
-def admin_adjust_ep(uuid: str, amount: int, ep_type: str, reason: str, actor: str) -> dict:
+def admin_adjust_ep(
+    uuid: str,
+    amount: int,
+    ep_type: str,
+    reason: str,
+    actor: str,
+    *,
+    notify: bool = True,
+    adjustment_id: str | None = None,
+) -> dict:
     """Grant or deduct EP for a user. amount can be positive (grant) or negative (deduct)."""
     if not uuid:
         return {"error": "UUID is required"}
@@ -2788,12 +2809,22 @@ def admin_adjust_ep(uuid: str, amount: int, ep_type: str, reason: str, actor: st
     if not os.path.isfile(_SHOP_DB):
         return {"error": "Shop database unavailable"}
     now_iso = _now_iso()
-    adj_id = str(_uuid_mod.uuid4())
+    adj_id = adjustment_id or str(_uuid_mod.uuid4())
     try:
         conn = sqlite3.connect(_SHOP_DB, timeout=10)
         conn.execute("PRAGMA journal_mode=WAL")
         from shop.ep_balance import _ensure_ep_adjustments_table
         _ensure_ep_adjustments_table(conn)
+        existing = conn.execute(
+            "SELECT id, created_at FROM ep_adjustments WHERE id = ?",
+            (adj_id,),
+        ).fetchone()
+        if existing:
+            conn.close()
+            return {
+                "ok": True, "id": existing[0], "uuid": uuid, "amount": amount,
+                "ep_type": ep_type, "created_at": existing[1], "idempotent": True,
+            }
         conn.execute(
             "INSERT INTO ep_adjustments (id, uuid, amount, ep_type, reason, actor, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2815,7 +2846,7 @@ def admin_adjust_ep(uuid: str, amount: int, ep_type: str, reason: str, actor: st
             break
 
     # DM notification
-    if discord_id:
+    if notify and discord_id:
         sign = "+" if amount > 0 else ""
         card_type = "ep_granted" if amount > 0 else "ep_deducted"
         _dm_card_in_background(

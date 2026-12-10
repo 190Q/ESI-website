@@ -1,0 +1,547 @@
+(function () {
+  'use strict';
+
+  var panel = document.getElementById('panel-quests');
+  if (!panel) return;
+
+  var board = null;
+  var activeFilter = 'all';
+  var search = '';
+  var selectedTag = '';
+  var selectedStatus = '';
+  var loaded = false;
+  var loading = false;
+  var loadingUser = null;
+  var dataUser = null;
+  var refreshQueued = false;
+  var cycleTimer = null;
+  var countdownTimer = null;
+
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function request(url, options) {
+    return fetch(url, Object.assign({ credentials: 'same-origin' }, options || {}))
+      .then(function (response) {
+        return response.json().catch(function () { return {}; }).then(function (data) {
+          return { ok: response.ok, status: response.status, data: data };
+        });
+      });
+  }
+
+  function post(url, data) {
+    return request(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data || {}),
+    });
+  }
+
+  function showToast(message, type) {
+    if (window.showToast) window.showToast(message, type || 'info');
+  }
+
+  function formatDate(value) {
+    return new Date(value).toLocaleString('en-GB', {
+      timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric',
+      hour: '2-digit', minute: '2-digit',
+    }) + ' UTC';
+  }
+
+  function renderAccessMessage(message, login) {
+    panel.innerHTML =
+      '<div class="quest-access">' +
+        '<h1 class="panel-title">Quest Board</h1>' +
+        '<p>' + esc(message) + '</p>' +
+        (login ? '<button class="quest-btn quest-btn--primary" id="questLoginBtn">Login with Discord</button>' : '') +
+      '</div>';
+    var loginButton = document.getElementById('questLoginBtn');
+    if (loginButton) {
+      loginButton.addEventListener('click', function () {
+        var navLogin = document.getElementById('loginBtn');
+        if (navLogin) navLogin.click();
+      });
+    }
+  }
+
+  function buildShell() {
+    if (panel.querySelector('#questBoardContent')) return;
+    panel.innerHTML =
+      '<div class="shop-balance-wrap"><div id="questSummary" class="shop-balance-bar"></div></div>' +
+      '<div id="questAlert"></div><div class="shop-main-layout">' +
+        '<div id="questFilters" class="shop-filters"></div><div id="questBoardContent" class="shop-content">' +
+        '<div class="shop-loading"><span class="loading-spinner"></span> Loading quests\u2026</div></div></div>' +
+      '<div class="quest-modal-backdrop" id="questClaimBackdrop" aria-hidden="true"></div>';
+  }
+
+  function filterQuest(quest) {
+    var matchesSearch = [quest.title, quest.description].concat(quest.tags || []).some(function (value) {
+      return String(value || '').toLowerCase().indexOf(search.toLowerCase().trim()) !== -1;
+    });
+    var status = statusLabel(quest).kind;
+    return matchesSearch && (activeFilter === 'all' || quest.cadence === activeFilter) &&
+      (!selectedTag || (quest.tags || []).indexOf(selectedTag) !== -1) &&
+      (!selectedStatus || status === selectedStatus);
+  }
+
+  function statusLabel(quest) {
+    if (quest.active_claim) {
+      return { text: String(quest.active_claim.status || 'pending').replace(/_/g, ' '), kind: 'pending' };
+    }
+    if (quest.completed) return { text: 'Complete', kind: 'complete' };
+    if (!quest.is_open) return { text: quest.status === 'active' ? 'Closed' : quest.status, kind: 'closed' };
+    if (quest.verification === 'tracked' && quest.progress && quest.progress.complete) {
+      return { text: 'Ready to claim', kind: 'ready' };
+    }
+    return { text: quest.verification === 'tracked' ? 'In progress' : 'Open', kind: 'open' };
+  }
+
+  function renderProgress(quest) {
+    if (quest.verification !== 'tracked') return '';
+    var progress = quest.progress;
+    if (!progress) {
+      return board.linked ? '<div class="quest-blocked">Tracking data is not available yet.</div>' : '';
+    }
+    var ratio = Math.max(0, Math.min(1, Number(progress.ratio || 0))) * 100;
+    var current = Number(progress.current || 0).toLocaleString('en-GB');
+    var target = Number(progress.target || 0).toLocaleString('en-GB');
+    var state = progress.available ? '' : ' quest-progress--unavailable';
+    return '<div class="quest-progress' + state + '">' +
+      '<div class="quest-progress-head"><span>' + esc(quest.metric_label || 'Progress') + '</span>' +
+      '<strong>' + current + ' / ' + target + '</strong></div>' +
+      '<div class="quest-progress-track"><span style="width:' + ratio.toFixed(1) + '%"></span></div>' +
+      (!progress.available ? '<small>Tracking data is not available yet.</small>' : '') +
+    '</div>';
+  }
+
+  function renderQuest(quest) {
+    var now = Date.now();
+    var start = Date.parse(quest.starts_at || '');
+    var end = Date.parse(quest.ends_at || '');
+    var cycleEnd = Date.parse((board.cycle_ends_at || {})[quest.cadence] || '');
+    var schedule = '';
+    if (isFinite(start) && start > now) {
+      schedule = 'Starts ' + formatDate(start);
+    } else if (isFinite(end) && end > now && (quest.cadence === 'static' || !isFinite(cycleEnd) || end < cycleEnd)) {
+      schedule = 'Ends ' + formatDate(end);
+    }
+    var action = '';
+    if (quest.can_claim) {
+      action = '<button class="quest-btn quest-btn--primary" data-quest-claim="' + esc(quest.id) + '">Claim reward</button>';
+    } else if (quest.block_reason && quest.block_reason !== 'Progress incomplete.') {
+      action = '<span class="quest-blocked">' + esc(quest.block_reason) + '</span>';
+    }
+    var rewards = window.QuestArt.rewardParts(quest).map(function (part) {
+      return '<span class="quest-art-reward--' + esc(part.colour) + '">' + esc(part.text) + '</span>';
+    }).join(' &amp; ') || 'No rewards';
+    return '<article class="quest-card">' +
+      '<button type="button" class="quest-art-button" data-quest-view="' + esc(quest.id) +
+        '" aria-label="Read full details for ' + esc(quest.title) + '">' +
+        '<img class="quest-card-image" src="/images/questboard.png" alt="">' +
+        '<span class="quest-art-copy" aria-hidden="true">' +
+          '<span class="quest-art-title">' + esc(quest.title) + '</span>' +
+          '<span class="quest-art-label">Requirement:</span>' +
+          '<span class="quest-art-requirement">' + esc(quest.description || 'Quest requirement') + '</span>' +
+          '<span class="quest-art-method">' + (quest.verification === 'tracked' ? 'Auto-tracked' : 'Proof required') + '</span>' +
+          '<span class="quest-art-label">Reward:</span>' +
+          '<span class="quest-art-rewards">' + rewards + '</span>' +
+        '</span>' +
+        '<span class="quest-art-hint">Read full details</span></button>' +
+      '<div class="quest-card-body">' +
+        (schedule ? '<div class="quest-schedule">' + esc(schedule) + '</div>' : '') +
+        renderProgress(quest) +
+        '<div class="quest-card-action"><span class="quest-cadence">' + esc(quest.cadence) + '</span>' + action + '</div>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function updateCountdowns() {
+    panel.querySelectorAll('[data-quest-cycle-end]').forEach(function (value) {
+      var end = Date.parse(value.getAttribute('data-quest-cycle-end'));
+      if (!isFinite(end)) {
+        value.textContent = 'Unavailable';
+        return;
+      }
+      var diff = Math.max(0, end - Date.now());
+      var days = Math.floor(diff / 86400000);
+      var hours = Math.floor((diff % 86400000) / 3600000);
+      var minutes = Math.floor((diff % 3600000) / 60000);
+      value.textContent = days + 'd ' + hours + 'h ' + minutes + 'm';
+    });
+  }
+
+  function renderCycle(cadence, end) {
+    return '<div class="bal-cycle"><span class="bal-cycle-label">' + cadence + ' reset</span>' +
+      '<span class="bal-cycle-value" data-quest-cycle-end="' + esc(end || '') + '"></span></div>';
+  }
+
+  function renderBoard() {
+    if (!board) return;
+    buildShell();
+    var tagSet = {};
+    (board.quests || []).forEach(function (quest) {
+      (quest.tags || []).forEach(function (tag) { tagSet[tag] = true; });
+    });
+    var quests = board.quests || [];
+    document.getElementById('questSummary').innerHTML = (board.maintenance_settings || {}).show_summary === false
+      ? '<div class="bal-block"><span class="bal-block-label">Quest board</span><span class="bal-block-value">Under maintenance</span></div>'
+      :
+      '<div class="bal-blocks"><div class="bal-block"><span class="bal-block-label">Quest points</span>' +
+      '<span class="bal-block-value">' + Number(board.quest_points || 0).toLocaleString('en-GB') + '</span></div>' +
+      '<div class="bal-block"><span class="bal-block-label">Badge</span><span class="bal-block-value">' +
+      esc(board.badge || 'No Badge') + '</span></div><div class="bal-block"><span class="bal-block-label">Available quests</span>' +
+      '<span class="bal-block-value">' + quests.filter(function (quest) { return quest.is_open; }).length + '</span></div></div>' +
+      '<div class="quest-cycles">' + renderCycle('Weekly', (board.cycle_ends_at || {}).weekly) +
+      renderCycle('Monthly', (board.cycle_ends_at || {}).monthly) + '</div>';
+    updateCountdowns();
+    document.getElementById('questAlert').innerHTML = board.read_only
+      ? '<div class="quest-alert">Quest board is under maintenance. Claims are temporarily unavailable.</div>'
+      : !board.linked ? '<div class="quest-alert">Link a Minecraft account before claiming quests.</div>' : '';
+    document.getElementById('questFilters').innerHTML =
+      '<div class="shop-filter-bar" id="questFilterBar"><div class="sf-search-row">' +
+      '<button type="button" id="questFilterToggle" class="sf-filter-btn" aria-label="Toggle filters" aria-expanded="false">' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8z"/></svg></button>' +
+      '<input type="search" id="questSearch" class="sf-search" placeholder="Search quests\u2026" aria-label="Search quests" value="' + esc(search) + '"></div>' +
+      '<div class="sf-section"><span class="sf-section-title">Type</span><div class="sf-chips">' +
+      ['all', 'weekly', 'monthly', 'static'].map(function (filter) {
+        return '<button type="button" class="shop-chip' + (activeFilter === filter ? ' active' : '') +
+          '" data-quest-filter="' + filter + '">' + esc(filter) + '</button>';
+      }).join('') + '</div></div>' +
+      '<div class="sf-section"><label class="sf-section-title" for="questTag">Category</label><select id="questTag" class="sf-select">' +
+      '<option value="">All</option>' + Object.keys(tagSet).sort().map(function (tag) {
+        return '<option value="' + esc(tag) + '"' + (selectedTag === tag ? ' selected' : '') + '>' + esc(tag) + '</option>';
+      }).join('') + '</select></div>' +
+      '<div class="sf-section"><label class="sf-section-title" for="questStatus">Status</label><select id="questStatus" class="sf-select">' +
+      [['', 'All'], ['open', 'Open'], ['ready', 'Ready to claim'], ['pending', 'Pending'], ['complete', 'Complete'], ['closed', 'Closed']].map(function (item) {
+        return '<option value="' + item[0] + '"' + (selectedStatus === item[0] ? ' selected' : '') + '>' + item[1] + '</option>';
+      }).join('') + '</select></div><button type="button" id="questReset" class="sf-reset-btn">Reset Filters</button></div>';
+    var filterBar = document.getElementById('questFilterBar');
+    var toggle = document.getElementById('questFilterToggle');
+    toggle.addEventListener('click', function () {
+      var open = filterBar.classList.toggle('shop-filter-bar--open');
+      toggle.setAttribute('aria-expanded', String(open));
+    });
+    document.getElementById('questSearch').addEventListener('input', function () { search = this.value; renderCards(); });
+    filterBar.querySelectorAll('[data-quest-filter]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        activeFilter = button.getAttribute('data-quest-filter');
+        filterBar.querySelectorAll('[data-quest-filter]').forEach(function (chip) { chip.classList.toggle('active', chip === button); });
+        renderCards();
+      });
+    });
+    document.getElementById('questTag').addEventListener('change', function () { selectedTag = this.value; renderCards(); });
+    document.getElementById('questStatus').addEventListener('change', function () { selectedStatus = this.value; renderCards(); });
+    document.getElementById('questReset').addEventListener('click', function () {
+      activeFilter = 'all'; search = ''; selectedTag = ''; selectedStatus = ''; renderBoard();
+    });
+    renderCards();
+  }
+
+  function refreshAfter(delay) {
+    if (cycleTimer) clearTimeout(cycleTimer);
+    cycleTimer = setTimeout(function () {
+      cycleTimer = null;
+      if (panel.classList.contains('active')) loadBoard(true);
+      else loaded = false;
+    }, delay);
+  }
+
+  function scheduleCycleRefresh() {
+    if (cycleTimer) { clearTimeout(cycleTimer); cycleTimer = null; }
+    if (countdownTimer) clearInterval(countdownTimer);
+    countdownTimer = setInterval(updateCountdowns, 60000);
+    var now = Date.now();
+    var cycles = board.cycle_ends_at || {};
+    var dates = [cycles.weekly, cycles.monthly];
+    (board.quests || []).forEach(function (quest) { dates.push(quest.starts_at, quest.ends_at); });
+    var upcoming = dates.map(function (date) { return Date.parse(date || ''); })
+      .filter(function (date) { return isFinite(date) && date > now; });
+    if (!upcoming.length) return;
+    var delay = Math.min(2147483647, Math.max(1000, Math.min.apply(null, upcoming) - now + 1000));
+    refreshAfter(delay);
+  }
+
+  function renderCards() {
+    if (!board) return;
+    var quests = (board.quests || []).filter(filterQuest);
+    var content = document.getElementById('questBoardContent');
+    if (!content) return;
+    content.innerHTML = '<div class="quest-grid">' +
+      (quests.length ? quests.map(renderQuest).join('') : '<div class="shop-empty">No quests match these filters.</div>') + '</div>';
+    content.querySelectorAll('[data-quest-view]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var quest = (board.quests || []).find(function (entry) { return entry.id === button.getAttribute('data-quest-view'); });
+        if (quest) openArtwork(quest);
+      });
+    });
+    content.querySelectorAll('[data-quest-claim]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var id = button.getAttribute('data-quest-claim');
+        var quest = (board.quests || []).find(function (entry) { return entry.id === id; });
+        if (quest) openClaimModal(quest);
+      });
+    });
+  }
+
+  function closeClaimModal() {
+    var backdrop = document.getElementById('questClaimBackdrop');
+    if (backdrop) {
+      backdrop.classList.remove('open');
+      backdrop.setAttribute('aria-hidden', 'true');
+      backdrop.innerHTML = '';
+    }
+  }
+
+  function openArtwork(quest) {
+    var backdrop = document.getElementById('questClaimBackdrop');
+    if (!backdrop) return;
+    var status = statusLabel(quest);
+    var start = Date.parse(quest.starts_at || '');
+    var end = Date.parse(quest.ends_at || '');
+    var submitted = Date.parse((quest.active_claim || {}).created_at || '');
+    var alternate = window.QuestArt.rewardText(quest, 'all_ep');
+    var canChooseAllEp = !!quest.allow_ep_alternative && Number(quest.le_amount || 0) > 0 &&
+      alternate !== 'No rewards';
+    var points = Number(quest.quest_points == null ? 1 : quest.quest_points);
+    var cycle = quest.cadence === 'weekly' ? 'The weekly cycle resets on Monday at 14:00 UTC.' :
+      quest.cadence === 'monthly' ? 'The monthly cycle resets on the first of the month at 14:00 UTC.' : '';
+    var repeat = quest.once_only ? 'Can only be completed once.' :
+      quest.cadence === 'static' ? 'Can be completed once per availability window.' : 'Can be completed once per cycle.';
+    var verification = quest.verification === 'tracked'
+      ? 'Progress is tracked automatically. Claim the reward after reaching the target.'
+      : 'Submit a proof link, an image or PDF, or a note for staff to review.';
+    var target = !quest.progress && quest.verification === 'tracked' && Number(quest.metric_target) > 0
+      ? '<p class="quest-detail-note">Target: ' + Number(quest.metric_target).toLocaleString('en-GB') + ' ' +
+        esc(quest.metric_label || 'progress') + '</p>' : '';
+    function detail(label, value) {
+      return '<div class="quest-detail-item"><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>';
+    }
+    backdrop.innerHTML = '<div class="quest-modal quest-art-modal" role="dialog" aria-modal="true" aria-labelledby="questArtTitle">' +
+      '<button type="button" class="quest-modal-close" id="questArtClose" aria-label="Close">&times;</button>' +
+      '<h2 id="questArtTitle">' + esc(quest.title) + '</h2>' +
+      '<p class="quest-art-description">' + esc(quest.description || 'No additional instructions.').replace(/\r?\n/g, '<br>') + '</p>' +
+      '<section class="quest-detail-section"><h3>Your status</h3><dl class="quest-detail-grid">' +
+        detail('Status', status.text) +
+        (isFinite(submitted) ? detail('Claim submitted', formatDate(submitted)) : '') +
+      '</dl>' + (quest.block_reason ? '<p class="quest-detail-note">' + esc(quest.block_reason) + '</p>' : '') +
+      '</section>' +
+      '<section class="quest-detail-section"><h3>Completion</h3>' +
+        '<p class="quest-detail-note">' + esc(verification) + '</p>' + target + renderProgress(quest) +
+      '</section>' +
+      '<section class="quest-detail-section"><h3>Rewards</h3><dl class="quest-detail-grid">' +
+        detail('Reward', window.QuestArt.rewardText(quest)) +
+        (canChooseAllEp ? detail('All EP option', alternate) : '') +
+        detail('Quest points', points.toLocaleString('en-GB')) +
+      '</dl>' + (Number(quest.le_amount || 0) > 0
+        ? '<p class="quest-detail-note">LE is collected from HR, Strat or Chief after approval.</p>' : '') +
+      '</section>' +
+      '<section class="quest-detail-section"><h3>Availability</h3><dl class="quest-detail-grid">' +
+        detail('Type', quest.cadence) +
+        (isFinite(start) ? detail('Starts', formatDate(start)) : '') +
+        (isFinite(end) ? detail('Ends', formatDate(end)) : '') +
+        (!isFinite(start) && !isFinite(end) ? detail('Schedule', 'No scheduled dates') : '') +
+        ((quest.tags || []).length ? detail('Categories', quest.tags.join(', ')) : '') +
+      '</dl><p class="quest-detail-note">' + esc(repeat) + (cycle ? ' ' + esc(cycle) : '') + '</p></section>' +
+      '<details class="quest-art-preview"><summary>View artwork</summary>' +
+        '<canvas class="quest-card-image quest-art-full" data-quest-art="detail" role="img" aria-label="' +
+        esc(quest.title) + ' quest board artwork"></canvas></details>' +
+      (quest.can_claim ? '<div class="quest-modal-actions"><button type="button" class="quest-btn quest-btn--primary" id="questDetailsClaim">Claim reward</button></div>' : '') +
+      '</div>';
+    backdrop.classList.add('open');
+    backdrop.setAttribute('aria-hidden', 'false');
+    backdrop.onclick = function (event) { if (event.target === backdrop) closeClaimModal(); };
+    document.getElementById('questArtClose').addEventListener('click', closeClaimModal);
+    var claim = document.getElementById('questDetailsClaim');
+    if (claim) claim.addEventListener('click', function () {
+      var current = (board && board.quests || []).find(function (entry) { return entry.id === quest.id; });
+      if (current && current.can_claim) openClaimModal(current);
+      else {
+        closeClaimModal();
+        showToast('This quest is no longer available to claim.', 'warn');
+      }
+    });
+    window.QuestArt.render(backdrop.querySelector('canvas'), quest);
+  }
+
+  function uploadProof(file) {
+    if (!file) return Promise.resolve('');
+    var form = new FormData();
+    form.append('file', file);
+    return fetch('/api/upload', { method: 'POST', credentials: 'same-origin', body: form })
+      .then(function (response) {
+        return response.json().then(function (data) {
+          if (!response.ok || !data.url) throw new Error(data.error || 'Proof upload failed');
+          return data.url;
+        });
+      });
+  }
+
+  function openClaimModal(quest) {
+    var backdrop = document.getElementById('questClaimBackdrop');
+    if (!backdrop) return;
+    var needsProof = quest.verification === 'proof';
+    var canChooseAllEp = !!quest.allow_ep_alternative && Number(quest.le_amount || 0) > 0 &&
+      window.QuestArt.rewardText(quest, 'all_ep') !== 'No rewards';
+    backdrop.innerHTML =
+      '<div class="quest-modal" role="dialog" aria-modal="true" aria-labelledby="questClaimTitle">' +
+        '<button type="button" class="quest-modal-close" id="questClaimClose" aria-label="Close">x</button>' +
+        '<h2 id="questClaimTitle">Claim ' + esc(quest.title) + '</h2>' +
+        '<p>' + (canChooseAllEp ? 'Select the reward you want to receive.' : 'Confirm your quest claim.') + '</p>' +
+        '<form id="questClaimForm">' +
+          '<label class="quest-choice"><input type="radio" name="rewardChoice" value="ep_le" checked>' +
+          '<span><strong>' + window.QuestArt.rewardText(quest) + '</strong>' +
+          (Number(quest.le_amount || 0) > 0 ? '<small>LE is collected from HR, Strat or Chief after approval.</small>' : '') +
+          '</span></label>' +
+          (canChooseAllEp
+            ? '<label class="quest-choice"><input type="radio" name="rewardChoice" value="all_ep">' +
+              '<span><strong>' + window.QuestArt.rewardText(quest, 'all_ep') + '</strong>' +
+              '<small>All LE converted to clean EP.</small></span></label>'
+            : '') +
+          (needsProof
+            ? '<label class="quest-form-label">Proof link<input id="questProofUrl" type="url" placeholder="https://..."></label>' +
+              '<div class="quest-form-label"><span>Upload proof</span><div class="quest-file-control">' +
+              '<input class="quest-file-input" id="questProofFile" type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.avif,.pdf">' +
+              '<label class="quest-btn" for="questProofFile">Choose file</label>' +
+              '<span id="questProofFileName">No file selected</span></div>' +
+              '<small>Images or PDF, up to 5 MB. For video, use a link.</small></div>' +
+              '<label class="quest-form-label">Notes<textarea id="questProofNote" rows="4" placeholder="Explain how you completed the quest."></textarea></label>'
+            : '<p class="quest-modal-note">Your tracked progress has been verified and will be rewarded immediately.</p>') +
+          '<div class="quest-modal-actions"><button type="button" class="quest-btn" id="questClaimCancel">Cancel</button>' +
+          '<button class="quest-btn quest-btn--primary" type="submit">Submit claim</button></div>' +
+        '</form>' +
+      '</div>';
+    backdrop.classList.add('open');
+    backdrop.setAttribute('aria-hidden', 'false');
+    document.getElementById('questClaimClose').addEventListener('click', closeClaimModal);
+    document.getElementById('questClaimCancel').addEventListener('click', closeClaimModal);
+    backdrop.onclick = function (event) {
+      if (event.target === backdrop) closeClaimModal();
+    };
+    var proofFile = document.getElementById('questProofFile');
+    if (proofFile) proofFile.addEventListener('change', function () {
+      document.getElementById('questProofFileName').textContent = this.files.length ? this.files[0].name : 'No file selected';
+    });
+    document.getElementById('questClaimForm').addEventListener('submit', function (event) {
+      event.preventDefault();
+      var submit = event.currentTarget.querySelector('[type="submit"]');
+      var choice = event.currentTarget.querySelector('[name="rewardChoice"]:checked').value;
+      var proofUrl = (document.getElementById('questProofUrl') || {}).value || '';
+      var note = (document.getElementById('questProofNote') || {}).value || '';
+      var fileInput = document.getElementById('questProofFile');
+      submit.disabled = true;
+      submit.textContent = 'Submitting...';
+      uploadProof(fileInput && fileInput.files ? fileInput.files[0] : null)
+        .then(function (uploadedUrl) {
+          return post('/api/quests/' + encodeURIComponent(quest.id) + '/claim', {
+            reward_choice: choice,
+            proof_url: uploadedUrl || proofUrl,
+            proof_note: note,
+          });
+        })
+        .then(function (result) {
+          if (!result.ok) throw new Error(result.data.error || 'Unable to submit claim');
+          closeClaimModal();
+          showToast('Quest claim submitted.', 'success');
+          loadBoard(true);
+        })
+        .catch(function (error) {
+          showToast(error.message || 'Unable to submit claim.', 'warn');
+          submit.disabled = false;
+          submit.textContent = 'Submit claim';
+        });
+    });
+  }
+
+  function loadBoard(force) {
+    if (!panel.classList.contains('active') && !force) return;
+    if (!window.state || !window.state.loggedIn) {
+      if (window.esiSessionPending) {
+        buildShell();
+        return;
+      }
+      board = null;
+      loaded = false;
+      dataUser = null;
+      if (cycleTimer) { clearTimeout(cycleTimer); cycleTimer = null; }
+      if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+      if (!panel.querySelector('#questLoginBtn')) renderAccessMessage('Log in with Discord to view the quest board.', true);
+      return;
+    }
+    var user = String((window.state.user || {}).id || '');
+    if (dataUser !== user) {
+      board = null;
+      loaded = false;
+      dataUser = user;
+      if (cycleTimer) { clearTimeout(cycleTimer); cycleTimer = null; }
+      if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+      if (panel.querySelector('#questBoardContent')) {
+        closeClaimModal();
+        document.getElementById('questSummary').innerHTML = '';
+        document.getElementById('questFilters').innerHTML = '';
+        document.getElementById('questAlert').innerHTML = '';
+        document.getElementById('questBoardContent').innerHTML =
+          '<div class="shop-loading"><span class="loading-spinner"></span> Loading quests\u2026</div>';
+      }
+    }
+    buildShell();
+    if (loading) {
+      if (force || loadingUser !== user) refreshQueued = true;
+      return;
+    }
+    if (loaded && !force) return;
+    loading = true;
+    loadingUser = user;
+    request('/api/quests/me').then(function (result) {
+      if (!window.state || !window.state.loggedIn || String((window.state.user || {}).id || '') !== user || dataUser !== user) return;
+      if (!result.ok) {
+        if (result.status === 403 || result.status === 503) {
+          board = null;
+          loaded = false;
+          if (cycleTimer) { clearTimeout(cycleTimer); cycleTimer = null; }
+          if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+          renderAccessMessage(result.data.error || 'Quest board is unavailable.', false);
+        } else if (loaded) {
+          showToast(result.data.error || 'Unable to refresh quests.', 'warn');
+          if (!cycleTimer) refreshAfter(60000);
+        }
+        else document.getElementById('questBoardContent').innerHTML =
+          '<div class="shop-empty">' + esc(result.data.error || 'Quests are only available to guild members.') + '</div>';
+        return;
+      }
+      board = result.data;
+      loaded = true;
+      renderBoard();
+      scheduleCycleRefresh();
+    }).catch(function () {
+      if (dataUser !== user) return;
+      if (loaded) {
+        showToast('Unable to refresh quests right now.', 'warn');
+        if (!cycleTimer) refreshAfter(60000);
+      }
+      else if (document.getElementById('questBoardContent')) document.getElementById('questBoardContent').innerHTML =
+        '<div class="shop-empty">Unable to load quests right now.</div>';
+    }).then(function () {
+      loading = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        loadBoard(true);
+      }
+    });
+  }
+
+  new MutationObserver(function () {
+    if (panel.classList.contains('active')) loadBoard();
+  }).observe(panel, { attributes: true, attributeFilter: ['class'] });
+
+  window.questsOnLogin = function () {
+    if (panel.classList.contains('active')) loadBoard(true);
+  };
+  window.loadQuestBoard = function () { loadBoard(true); };
+  if (panel.classList.contains('active')) loadBoard();
+}());

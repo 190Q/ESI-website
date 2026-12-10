@@ -467,12 +467,15 @@
       if (target === 'promotions'    && !hasJurorPlus()) return;
       if (target === 'events-manage' && !hasEventsAccess()) return;
       if (target === 'guild-info'    && !hasGuildInfoAccess()) return;
+      if (target === 'quests-admin'  && !hasQuestManageAccess()) return;
       navItems.forEach(n => n.classList.remove('active'));
       item.classList.add('active');
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       const panel = document.getElementById('panel-' + target);
       if (panel) panel.classList.add('active');
       if (window.updateHash) window.updateHash();
+      else if (target === 'quests') history.pushState(null, '', '/quests');
+      else if (target === 'quests-admin') history.pushState(null, '', '/quests/manage');
       try {
         if (window.ESITrack) window.ESITrack.event('nav_click', { target: target, area: 'sidebar' });
       } catch (e) { /* analytics must never break navigation */ }
@@ -648,24 +651,26 @@ var _EVENTS_ACCESS     = [];
 var _EVENTS_MANAGE_ANY = [];
 var _CHIEF_PLUS        = [];
 var _GUILD_INFO_ACCESS = [];
+var _QUEST_MANAGE_ACCESS = [];
 var _configLoaded      = false;
 
 var _configPromise = fetch('/api/config')
   .then(function (r) { return r.json(); })
   .then(function (cfg) {
-    ESI_STAFF_ROLES   = cfg.staffRoles   || [];
-    ESI_RANK_ROLES    = cfg.rankRoles    || [];
-    ESI_ECHELON_ROLES = cfg.echelonRoles || [];
-    ESI_CITIZEN_ROLE  = cfg.citizenRole  || ESI_CITIZEN_ROLE;
-    ESI_MEDALS        = cfg.medals       || [];
-    ESI_BADGES        = cfg.badges       || [];
-    _ESI_APP_FORMS    = cfg.applicationForms || {};
-    _PARLIAMENT_PLUS  = cfg.permissions  ? cfg.permissions.parliamentPlus  || [] : [];
-    _JUROR_PLUS       = cfg.permissions  ? cfg.permissions.jurorPlus       || [] : [];
-    _EVENTS_ACCESS    = cfg.permissions  ? cfg.permissions.eventsAccess    || [] : [];
-    _EVENTS_MANAGE_ANY = cfg.permissions ? cfg.permissions.eventsManageAny || [] : [];
-    _CHIEF_PLUS        = cfg.permissions ? cfg.permissions.chiefPlus       || [] : [];
-    _GUILD_INFO_ACCESS = cfg.permissions ? cfg.permissions.guildInfoAccess || [] : [];
+    ESI_STAFF_ROLES      = cfg.staffRoles                                      || [];
+    ESI_RANK_ROLES       = cfg.rankRoles                                       || [];
+    ESI_ECHELON_ROLES    = cfg.echelonRoles                                    || [];
+    ESI_CITIZEN_ROLE     = cfg.citizenRole                                     || ESI_CITIZEN_ROLE;
+    ESI_MEDALS           = cfg.medals                                          || [];
+    ESI_BADGES           = cfg.badges                                          || [];
+    _ESI_APP_FORMS       = cfg.applicationForms                                || {};
+    _PARLIAMENT_PLUS     = cfg.permissions  ? cfg.permissions.parliamentPlus   || [] : [];
+    _JUROR_PLUS          = cfg.permissions  ? cfg.permissions.jurorPlus        || [] : [];
+    _EVENTS_ACCESS       = cfg.permissions  ? cfg.permissions.eventsAccess     || [] : [];
+    _EVENTS_MANAGE_ANY   = cfg.permissions ? cfg.permissions.eventsManageAny   || [] : [];
+    _CHIEF_PLUS          = cfg.permissions ? cfg.permissions.chiefPlus         || [] : [];
+    _GUILD_INFO_ACCESS   = cfg.permissions ? cfg.permissions.guildInfoAccess   || [] : [];
+    _QUEST_MANAGE_ACCESS = cfg.permissions ? cfg.permissions.questManageAccess || [] : [];
     window.ESI_DEV_MODE     = !!cfg.devMode;
     window.ESI_DISCORD_GUILD_ID = cfg.guildId || '';
     window.ESI_SERVER_TZ    = cfg.serverTimezone || 'UTC';
@@ -1556,6 +1561,8 @@ function applyLogin(user) {
       // eagerly preload queue badges on sidebar nav items
       if (hasShopAdmin() && window.preloadShopAdminBadge) window.preloadShopAdminBadge();
       if (hasCreatorAccess() && window.preloadCreatorStudioBadge) window.preloadCreatorStudioBadge();
+      if (window.questsOnLogin) window.questsOnLogin();
+      if (window.questsAdminOnLogin) window.questsAdminOnLogin();
       // guild-info access can come from a Discord permission, so always probe the server
       if (window.preloadGuildInfoBadge) window.preloadGuildInfoBadge();
       renderProfile(user);
@@ -1569,6 +1576,7 @@ function applyLogin(user) {
       if (_first === 'shop'   && _parts[1] === 'studio') wantedPanel = 'creator-studio';
       if (_first === 'guild'  && _parts[1] === 'info')   wantedPanel = 'guild-info';
       if (_first === 'guild'  && _parts[1] === 'health') wantedPanel = 'guild-health';
+      if (_first === 'quests' && _parts[1] === 'manage') wantedPanel = 'quests-admin';
       var activePanel = document.querySelector('.panel.active');
       if (wantedPanel && activePanel && activePanel.id !== 'panel-' + wantedPanel) {
         switchToPanel(wantedPanel);
@@ -1619,6 +1627,7 @@ if (savedUser) {
                 if (_nav.shop)           { var _e = document.getElementById('shopNavItem');           if (_e) _e.style.display = ''; }
                 if (_nav.creatorStudio)   { var _e = document.getElementById('creatorStudioNavItem');  if (_e) _e.style.display = ''; }
                 if (_nav.shopAdmin)       { var _e = document.getElementById('shopAdminNavItem');      if (_e) _e.style.display = ''; }
+                if (_nav.questsAdmin)     { var _e = document.getElementById('questsAdminNavItem');     if (_e) _e.style.display = ''; }
                 if (_nav.manage)          { var _e = document.getElementById('manageSection');         if (_e) _e.style.display = 'block'; }
                 if (_nav.inactivity)      { var _e = document.querySelector('[data-panel="inactivity"]');    if (_e) _e.parentElement.style.display = ''; }
                 if (_nav.promotions)      { var _e = document.querySelector('[data-panel="promotions"]');    if (_e) _e.parentElement.style.display = ''; }
@@ -1637,6 +1646,7 @@ if (savedUser) {
         if (_urlFirst === 'shop'   && _urlParts[1] === 'studio') _wantPanel = 'creator-studio';
         if (_urlFirst === 'guild'  && _urlParts[1] === 'info')   _wantPanel = 'guild-info';
         if (_urlFirst === 'guild'  && _urlParts[1] === 'health') _wantPanel = 'guild-health';
+        if (_urlFirst === 'quests' && _urlParts[1] === 'manage') _wantPanel = 'quests-admin';
         var _wantPanelEl = document.getElementById('panel-' + _wantPanel);
         if (_wantPanelEl && _wantPanel !== 'player') {
             document.querySelectorAll('.panel').forEach(function (p) { p.classList.remove('active'); });
@@ -1660,9 +1670,11 @@ if (savedUser) {
 }
 
 // verify the session is still valid, then silently refresh roles/name/avatar
+window.esiSessionPending = true;
 fetch('/auth/session', { credentials: 'same-origin' })
     .then(r => r.json())
     .then(function(data) {
+        window.esiSessionPending = false;
         if (data.loggedIn) {
             localStorage.setItem('esi_user', JSON.stringify(_userForCache(data.user)));
             applyLogin(data.user);
@@ -1691,6 +1703,8 @@ fetch('/auth/session', { credentials: 'same-origin' })
                 applyPermissions();
             }
             updateLoginButton();
+            if (window.questsOnLogin) window.questsOnLogin();
+            if (window.questsAdminOnLogin) window.questsAdminOnLogin();
             if (_authFailed) {
                 _authFailed = false;
                 showToast('\u26a0 Login failed. Please try again.', 'warn');
@@ -1698,8 +1712,11 @@ fetch('/auth/session', { credentials: 'same-origin' })
         }
     })
     .catch(function () {
+        window.esiSessionPending = false;
         // server unreachable, still reveal the button with whatever state we have
         updateLoginButton();
+        if (!state.loggedIn && window.questsOnLogin) window.questsOnLogin();
+        if (!state.loggedIn && window.questsAdminOnLogin) window.questsAdminOnLogin();
     });
 
   // if the user navigates back (e.g. closes the Discord auth page),
@@ -1733,6 +1750,8 @@ fetch('/auth/session', { credentials: 'same-origin' })
           state.user = null;
           updateLoginButton();
           applyPermissions();
+          if (window.questsOnLogin) window.questsOnLogin();
+          if (window.questsAdminOnLogin) window.questsAdminOnLogin();
           showToast('Your session has ended.', 'info');
         }
       })
@@ -1828,6 +1847,23 @@ fetch('/auth/session', { credentials: 'same-origin' })
     return _GUILD_INFO_ACCESS.some(function (id) { return roles.includes(id); });
   }
 
+  function hasQuestManageAccess() {
+    if (!state.loggedIn || !state.user) return false;
+    if (window._questServerAccess && window._questServerAccess.userId === String(state.user.id || '') &&
+        typeof window._questServerAccess.can_manage === 'boolean') {
+      return !window._questServerAccess.admin_banned &&
+        (window._questServerAccess.can_manage || window._questServerAccess.privilege_pending);
+    }
+    var roles = state.user.roles || [];
+    return _QUEST_MANAGE_ACCESS.some(function (id) { return roles.includes(id); });
+  }
+
+  function questAccessPending() {
+    if (!state.loggedIn || !state.user || window.location.pathname.replace(/\/$/, '') !== '/quests/manage') return false;
+    var access = window._questServerAccess;
+    return !access || access.userId !== String(state.user.id || '') || typeof access.can_manage !== 'boolean';
+  }
+
   // true if the user is an approved Creator (flag set by server in session)
   // Parliament+ users are excluded: they already have the full Manage Shop panel
   function hasCreatorAccess() {
@@ -1877,12 +1913,16 @@ fetch('/auth/session', { credentials: 'same-origin' })
     const shopAdminNav = document.getElementById('shopAdminNavItem');
     if (shopAdminNav) shopAdminNav.style.display = canShopAdmin ? '' : 'none';
 
+    const canQuestManage = hasQuestManageAccess();
+    const questsAdminNav = document.getElementById('questsAdminNavItem');
+    if (questsAdminNav) questsAdminNav.style.display = canQuestManage ? '' : 'none';
+
     const canGuildInfo = hasGuildInfoAccess();
     const guildInfoNav = document.getElementById('guildInfoNavItem');
     if (guildInfoNav) guildInfoNav.style.display = canGuildInfo ? '' : 'none';
     // show management section if any sub-item is visible
     if (manageSection) {
-      manageSection.style.display = (canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canGuildInfo) ? 'block' : 'none';
+      manageSection.style.display = (canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canQuestManage || canGuildInfo) ? 'block' : 'none';
     }
 
     const inactivityNav   = document.querySelector('[data-panel="inactivity"]');
@@ -1901,6 +1941,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
         (activePanel.id === 'panel-shop'          && !canShop) ||
         (activePanel.id === 'panel-creator-studio' && !canCreatorStudio) ||
         (activePanel.id === 'panel-shop-admin'    && !canShopAdmin) ||
+        (activePanel.id === 'panel-quests-admin'  && !canQuestManage && !questAccessPending() && (state.loggedIn || !window.esiSessionPending)) ||
         (activePanel.id === 'panel-inactivity'    && !canInactivity) ||
         (activePanel.id === 'panel-promotions'    && !canPromotions) ||
         (activePanel.id === 'panel-guild-health'  && !canGuildHealth) ||
@@ -1926,8 +1967,8 @@ fetch('/auth/session', { credentials: 'same-origin' })
     // persist nav visibility so the next page load can restore it instantly
     if (state.loggedIn) {
       localStorage.setItem('esi_nav_cache', JSON.stringify({
-        shop: canShop, creatorStudio: canCreatorStudio, shopAdmin: canShopAdmin,
-        manage: !!(canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canGuildInfo),
+        shop: canShop, creatorStudio: canCreatorStudio, shopAdmin: canShopAdmin, questsAdmin: canQuestManage,
+        manage: !!(canInactivity || canPromotions || canGuildHealth || canEvents || canShopAdmin || canQuestManage || canGuildInfo),
         inactivity: canInactivity, promotions: canPromotions, eventsManage: canEvents,
         guildInfo: canGuildInfo, guildHealth: canGuildHealth,
       }));
@@ -2537,10 +2578,10 @@ fetch('/auth/session', { credentials: 'same-origin' })
   var showToast = window.showToast;
 
   /* panel switching */
-  var _LOGIN_REQUIRED_PANELS = ['creator-studio', 'shop-admin', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
+  var _LOGIN_REQUIRED_PANELS = ['quests', 'quests-admin', 'creator-studio', 'shop-admin', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
 
   function switchToPanel(panel) {
-    const validPanels = ['player', 'guild', 'bot', 'events', 'shop', 'creator-studio', 'shop-admin', 'profile', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
+    const validPanels = ['player', 'guild', 'bot', 'events', 'quests', 'quests-admin', 'shop', 'creator-studio', 'shop-admin', 'profile', 'inactivity', 'promotions', 'guild-health', 'events-manage', 'guild-info'];
     let target = validPanels.includes(panel) ? panel : 'player';
 
     // If the panel requires login and user isn't logged in, show auth gate
@@ -2550,7 +2591,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
       const panelEl = document.getElementById('panel-' + target);
       if (panelEl) {
         panelEl.classList.add('active');
-        if (window.renderAuthGate) window.renderAuthGate(panelEl);
+        if (window.renderAuthGate && ((target !== 'quests-admin' && target !== 'quests') || !window.esiSessionPending)) window.renderAuthGate(panelEl);
       }
       return;
     }
@@ -2558,14 +2599,15 @@ fetch('/auth/session', { credentials: 'same-origin' })
     // quietly fall back if they can't access the panel
     if (!_cachedLoginApplied || _configLoaded) {
       var _before = target;
-      if (target === 'shop'            && isShopBanned())        target = 'player';
-      if (target === 'creator-studio'  && !hasCreatorAccess())   target = 'player';
-      if (target === 'shop-admin'      && !hasShopAdmin())       target = 'player';
-      if (target === 'inactivity'      && !hasParliamentPlus())  target = 'player';
-      if (target === 'promotions'      && !hasJurorPlus())       target = 'player';
-      if (target === 'events-manage'   && !hasEventsAccess())    target = 'player';
-      if (target === 'guild-info'      && !hasGuildInfoAccess()) target = 'player';
-      if (target === 'guild-health'    && !hasParliamentPlus())  target = 'player';
+      if (target === 'shop'            && isShopBanned())                                                    target = 'player';
+      if (target === 'creator-studio'  && !hasCreatorAccess())                                               target = 'player';
+      if (target === 'shop-admin'      && !hasShopAdmin())                                                   target = 'player';
+      if (target === 'quests-admin'    && _configLoaded && !hasQuestManageAccess() && !questAccessPending()) target = 'player';
+      if (target === 'inactivity'      && !hasParliamentPlus())                                              target = 'player';
+      if (target === 'promotions'      && !hasJurorPlus())                                                   target = 'player';
+      if (target === 'events-manage'   && !hasEventsAccess())                                                target = 'player';
+      if (target === 'guild-info'      && !hasGuildInfoAccess())                                             target = 'player';
+      if (target === 'guild-health'    && !hasParliamentPlus())                                              target = 'player';
       if (_before !== target);
     }
     navItems.forEach(n => n.classList.remove('active'));
@@ -2596,6 +2638,17 @@ fetch('/auth/session', { credentials: 'same-origin' })
   window.hasShopAdmin         = hasShopAdmin;
   window.hasCreatorAccess     = hasCreatorAccess;
   window.hasGuildInfoAccess   = hasGuildInfoAccess;
+  window.hasQuestManageAccess = hasQuestManageAccess;
+  window.applyQuestAccess = function (access, userId) {
+    if (!state.loggedIn || !state.user || String(state.user.id || '') !== userId) return;
+    window._questServerAccess = Object.assign({ userId: userId }, access);
+    if (!_configLoaded && typeof access.can_manage !== 'boolean') return;
+    applyPermissions();
+    if (window.location.pathname.replace(/\/$/, '') === '/quests/manage' && hasQuestManageAccess() &&
+        !document.getElementById('panel-quests-admin').classList.contains('active')) {
+      switchToPanel('quests-admin');
+    }
+  };
   window.isGuildMember        = isGuildMember;
   window.renderMarkdown       = renderMarkdown;
 
@@ -2609,6 +2662,7 @@ fetch('/auth/session', { credentials: 'same-origin' })
     if (_urlF === 'shop'   && _urlP[1] === 'studio') _wp = 'creator-studio';
     if (_urlF === 'guild'  && _urlP[1] === 'info')   _wp = 'guild-info';
     if (_urlF === 'guild'  && _urlP[1] === 'health') _wp = 'guild-health';
+    if (_urlF === 'quests' && _urlP[1] === 'manage') _wp = 'quests-admin';
     var _wpEl = document.getElementById('panel-' + _wp);
     if (_wpEl && _wp !== 'player') {
       document.querySelectorAll('.panel').forEach(function (p) { p.classList.remove('active'); });

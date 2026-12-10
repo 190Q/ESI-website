@@ -3170,6 +3170,7 @@
   // Map a data-panel identifier to its URL path.
   function panelToPath(panel) {
     if (panel === 'events-manage')  return '/events/manage';
+    if (panel === 'quests-admin')   return '/quests/manage';
     if (panel === 'shop-admin')     return '/shop/admin';
     if (panel === 'creator-studio') return '/shop/studio';
     if (panel === 'guild-info')     return '/guild/info';
@@ -3181,6 +3182,7 @@
   function pathToPanel(parts) {
     var panel = parts[0] || 'player';
     if (panel === 'events' && parts[1] === 'manage') return 'events-manage';
+    if (panel === 'quests' && parts[1] === 'manage') return 'quests-admin';
     if (panel === 'shop'   && parts[1] === 'admin')  return 'shop-admin';
     if (panel === 'shop'   && parts[1] === 'studio') return 'creator-studio';
     if (panel === 'guild'  && parts[1] === 'info')   return 'guild-info';

@@ -433,7 +433,7 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 _ALLOWED_STATIC_PREFIXES = ("/css/", "/js/", "/images/", "/assets/", "/public/", "/wynnpiece/")
 _ALLOWED_STATIC_FILES    = ("/index.html", "/favicon.ico", "/wynnpiece", "/wynnpiece/manage")
-_SPA_PANELS              = ("player", "guild", "bot", "inactivity", "promotions", "events", "shop", "shop-admin", "events-manage")
+_SPA_PANELS              = ("player", "guild", "bot", "inactivity", "promotions", "events", "quests", "shop", "shop-admin", "events-manage")
 
 # WordPress-probe detection: any hit on one of these paths is almost
 # certainly an automated scanner looking for a WP install to exploit.
@@ -956,6 +956,9 @@ _SPA_ROUTE_DEFS = (
     ("/events",               "spa_events"),
     ("/events/",              "spa_events_root",   {"_path": ""}),
     ("/events/<path:_path>",  "spa_events_path"),
+    ("/quests",               "spa_quests"),
+    ("/quests/",              "spa_quests_root",   {"_path": ""}),
+    ("/quests/<path:_path>",  "spa_quests_path"),
     ("/shop",                 "spa_shop"),
     ("/shop/",                "spa_shop_root",     {"_path": ""}),
     ("/shop/<path:_path>",    "spa_shop_path"),

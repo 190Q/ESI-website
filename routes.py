@@ -42,7 +42,7 @@ from config import (
     _ROLE_VALAENDOR, _ROLE_PARLIAMENT, _ROLE_CONGRESS, _ROLE_JUROR, _ROLE_CITIZEN,
     _ROLE_GRAND_DUKE, _ROLE_ARCHDUKE, _ROLE_EMPEROR,
     _PARLIAMENT_PLUS, _JUROR_PLUS, _CHIEF_PLUS, _CITIZEN_PLUS,
-    _EVENTS_ACCESS, _EVENTS_MANAGE_ANY,
+    _EVENTS_ACCESS, _EVENTS_MANAGE_ANY, _QUEST_MANAGE_ACCESS,
     _GUILD_INFO_SERVER_ID, _GUILD_INFO_FORUM_CHANNEL_ID,
     _CLIENT_CONFIG,
     _TICKET_GUILD_ID, _STAFF_ROLE_DEFS,
@@ -67,6 +67,28 @@ from shop.state import (
     claim_due_maintenance_eta_notification as _shop_claim_due_maintenance_eta_notification,
 )
 from guild_info import admin as _gi_admin
+from quests import (
+    ensure_quests_db as _ensure_quests_db,
+    list_public_quests as _list_public_quests,
+    get_player_board as _get_player_quest_board,
+    list_player_claims as _list_player_quest_claims,
+    submit_claim as _submit_quest_claim,
+    admin_list_quests as _admin_list_quests,
+    admin_reorder_quests as _admin_reorder_quests,
+    admin_upsert_quest as _admin_upsert_quest,
+    admin_set_quest_active as _admin_set_quest_active,
+    admin_delete_quest as _admin_delete_quest,
+    admin_list_queue as _admin_quest_queue,
+    admin_review_claim as _admin_review_quest_claim,
+    admin_mark_le_paid as _admin_mark_quest_le_paid,
+    admin_override_grant as _admin_quest_override_grant,
+    admin_query_logs as _admin_query_quest_logs,
+    admin_list_players as _admin_quest_players,
+    get_metric_options as _quest_metric_options,
+)
+from quests.service import QuestError as _QuestError
+from quests.announcement import start_weekly_quest_announcement_worker
+from quests import access as _quest_access
 import ipaddress
 
 from events import apply_leaderboard_row_hooks
@@ -159,6 +181,7 @@ def _register_event_blueprints():
 
 
 _register_event_blueprints()
+_ensure_quests_db()
 
 
 # Bot permission audit - runs once in a background thread at startup.
@@ -2605,6 +2628,535 @@ def shop_request_refund():
         return jsonify({"error": "Reason is required"}), 400
     from shop.orders import request_refund
     result = request_refund(user.get("id", ""), purchase_id, reason)
+    return jsonify(result), 200 if result.get("ok") else 400
+
+
+# Quest board endpoints
+_QUEST_ADMIN = set(_QUEST_MANAGE_ACCESS)
+
+def _quest_role_level(roles):
+    roles = set(roles or [])
+    if roles & _PARLIAMENT_PLUS:
+        return 2
+    return 1 if roles & _QUEST_ADMIN else 0
+
+
+def _quest_user_level(user, *, create_request=True):
+    if _is_owner_user(user):
+        return 3, False
+    return _quest_access.effective_level(
+        str(user.get("id") or ""), _quest_actor(user), _quest_role_level(user.get("roles")),
+        create_request=create_request,
+    )
+
+
+def _quest_effective_maintenance(settings, user, section):
+    effective = dict(settings[section])
+    fields = _quest_access.BOARD_FIELDS if section == "board" else _quest_access.ADMIN_FIELDS
+    level, _ = _quest_user_level(user, create_request=False) if user else (0, False)
+    user_type = "parliament_admins" if level >= 2 else "quest_managers" if level == 1 else "normal_users"
+    applies = not _is_owner_user(user) and _audience_applies_to_user(
+        effective.get("affected_user_types"), user_type, set(_quest_access.AUDIENCES),
+    )
+    if settings["enabled"] or not applies:
+        effective.update(dict.fromkeys(fields, True))
+    return effective
+
+
+def _require_quest_member(*, action=False):
+    user, err = _require_login()
+    if err:
+        return None, err
+    if not _is_owner_user(user) and not is_guild_member(user.get("roles") or []):
+        return None, (jsonify({"error": "Quests are only available to guild members"}), 403)
+    if not _is_owner_user(user) and _quest_access.get_access(user.get("id", ""))["board_banned"]:
+        return None, (jsonify({"error": "You have been banned from the quest board"}), 403)
+    settings = _quest_access.get_settings()
+    effective = _quest_effective_maintenance(settings, user, "board")
+    if not effective["board_visible"]:
+        return None, (jsonify({"error": "Quest board is unavailable during maintenance"}), 503)
+    if action and not settings["enabled"] and not _is_owner_user(user):
+        return None, (jsonify({"error": "Quest board is under maintenance"}), 503)
+    return user, None
+
+
+def _require_quest_admin(scope=None, action=None):
+    user, err = _require_login()
+    if err:
+        return None, err
+    if not _is_owner_user(user) and _quest_access.get_access(user.get("id", ""))["admin_banned"]:
+        return None, (jsonify({"error": "You have been banned from manage quests"}), 403)
+    level, pending = _quest_user_level(user)
+    if level <= 0:
+        message = "Your quest management privileges are pending owner approval" if pending else "Insufficient permissions"
+        return None, (jsonify({"error": message}), 403)
+    settings = _quest_effective_maintenance(_quest_access.get_settings(), user, "admin")
+    scope_flag = {"quests": "show_quests_tab", "queue": "show_queue_tab",
+                  "logs": "show_logs_tab", "users": "show_users_tab"}.get(scope)
+    action_flag = {"quests": "allow_quest_edit", "queue": "allow_queue_actions",
+                   "users": "allow_user_edit"}.get(action)
+    if not settings["admin_visible"] or (scope_flag and not settings[scope_flag]) or (
+        action_flag and not settings[action_flag]
+    ):
+        return None, (jsonify({"error": "This section is unavailable during maintenance"}), 403)
+    return user, None
+
+
+def _quest_actor(user: dict) -> str:
+    return str(user.get("nick") or user.get("username") or user.get("id") or "Unknown")[:80]
+
+
+def _maybe_notify_quest_maintenance_eta():
+    owner_id = _owner_discord_id()
+    eta = _quest_access.claim_due_eta() if owner_id and not _quest_access.get_settings()["enabled"] else None
+    if eta:
+        _dm_in_background(owner_id, f"Quest board maintenance ETA reached ({eta}). The board is still off.", low_urgency=False)
+
+
+@app.route("/api/quests")
+@rate_limit(60)
+def quests_list():
+    _maybe_notify_quest_maintenance_eta()
+    viewer = session.get("user")
+    if viewer and not _is_owner_user(viewer) and _quest_access.get_access(viewer.get("id", ""))["board_banned"]:
+        return jsonify({"error": "You have been banned from the quest board"}), 403
+    settings = _quest_effective_maintenance(_quest_access.get_settings(), viewer, "board")
+    return jsonify({"quests": _list_public_quests() if settings["board_visible"] and settings["show_quests"] else [],
+                    "metrics": _quest_metric_options()})
+
+
+@app.route("/api/quests/me")
+@rate_limit(60)
+def quests_me():
+    _maybe_notify_quest_maintenance_eta()
+    user, err = _require_quest_member()
+    if err:
+        return err
+    settings = _quest_access.get_settings()
+    effective = _quest_effective_maintenance(settings, user, "board")
+    board = _get_player_quest_board(user.get("id", ""))
+    if not effective["show_quests"]:
+        board["quests"] = []
+    if not effective["show_claims"]:
+        board["claims"] = []
+        for quest in board["quests"]:
+            quest["active_claim"] = None
+            quest["completed"] = False
+    if not effective["show_summary"]:
+        board.update({"quest_points": None, "badge": None})
+    board["maintenance_settings"] = effective
+    board["quest_enabled"] = settings["enabled"]
+    board["read_only"] = not settings["enabled"] and not _is_owner_user(user)
+    if board["read_only"]:
+        for quest in board["quests"]:
+            quest["can_claim"] = False
+            quest["block_reason"] = "Quest board is under maintenance."
+    return jsonify(board)
+
+
+@app.route("/api/quests/claims")
+@rate_limit(30)
+def quest_claims():
+    user, err = _require_quest_member()
+    if err:
+        return err
+    effective = _quest_effective_maintenance(_quest_access.get_settings(), user, "board")
+    if not effective["show_claims"]:
+        return jsonify({"error": "Claim history is unavailable during maintenance"}), 503
+    return jsonify({"claims": _list_player_quest_claims(user.get("id", ""))})
+
+
+@app.route("/api/quests/<quest_id>/claim", methods=["POST"])
+@rate_limit(5, 60)
+def quest_claim_submit(quest_id: str):
+    user, err = _require_quest_member(action=True)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+    try:
+        result = _submit_quest_claim(
+            user.get("id", ""),
+            quest_id,
+            body.get("reward_choice"),
+            body.get("proof_url"),
+            body.get("proof_note"),
+        )
+        _track_server("quest", {"action": "claim", "quest": quest_id}, user_id=user.get("id", ""))
+        return jsonify(result)
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/state")
+@rate_limit(60)
+def admin_quests_state():
+    user, err = _require_login()
+    if err:
+        return err
+    access = _quest_access.get_access(user.get("id", ""))
+    owner = _is_owner_user(user)
+    level, pending = _quest_user_level(user, create_request=owner or not access["admin_banned"])
+    settings = _quest_access.get_settings()
+    _maybe_notify_quest_maintenance_eta()
+    return jsonify({
+        "ok": True,
+        "can_manage": bool(level and (owner or not access["admin_banned"])),
+        "level": level,
+        "privilege_pending": pending,
+        "admin_banned": bool(access["admin_banned"]) and not owner,
+        "board_banned": bool(access["board_banned"]) and not owner,
+        "can_toggle": owner,
+        "settings": settings,
+        "effective_admin_settings": _quest_effective_maintenance(settings, user, "admin"),
+        "actor": _quest_actor(user),
+        "metrics": _quest_metric_options(),
+    })
+
+
+@app.route("/api/admin/quests/state", methods=["POST"])
+@rate_limit(10)
+def admin_quests_update_state():
+    user, err = _require_login()
+    if err:
+        return err
+    if not _is_owner_user(user):
+        return jsonify({"error": "Only the owner can change quest maintenance settings"}), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+    return jsonify({"ok": True, "settings": _quest_access.update_settings(body, _quest_actor(user))})
+
+
+@app.route("/api/admin/quests")
+@rate_limit(60)
+def admin_quests_list():
+    _, err = _require_quest_admin("quests")
+    if err:
+        return err
+    return jsonify({"quests": _admin_list_quests(), "metrics": _quest_metric_options()})
+
+
+@app.route("/api/admin/quests", methods=["POST"])
+@rate_limit(20, 60)
+def admin_quests_create():
+    user, err = _require_quest_admin("quests", "quests")
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+    try:
+        return jsonify(_admin_upsert_quest(body, _quest_actor(user)))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/<quest_id>", methods=["PUT"])
+@rate_limit(20, 60)
+def admin_quests_update(quest_id: str):
+    user, err = _require_quest_admin("quests", "quests")
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+    try:
+        return jsonify(_admin_upsert_quest(body, _quest_actor(user), quest_id))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/reorder", methods=["POST"])
+@rate_limit(20, 60)
+def admin_quests_reorder():
+    user, err = _require_quest_admin("quests", "quests")
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+    try:
+        return jsonify(_admin_reorder_quests(body.get("ordered_ids"), _quest_actor(user)))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/<quest_id>", methods=["DELETE"])
+@rate_limit(10, 60)
+def admin_quests_delete(quest_id: str):
+    user, err = _require_quest_admin("quests", "quests")
+    if err:
+        return err
+    try:
+        return jsonify(_admin_delete_quest(quest_id, _quest_actor(user)))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/<quest_id>/status", methods=["POST"])
+@rate_limit(20, 60)
+def admin_quests_status(quest_id: str):
+    user, err = _require_quest_admin("quests", "quests")
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(_admin_set_quest_active(quest_id, body.get("status"), _quest_actor(user)))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/queue")
+@rate_limit(60)
+def admin_quests_queue():
+    user, err = _require_quest_admin("queue")
+    if err:
+        return err
+    result = _admin_quest_queue()
+    if _is_owner_user(user):
+        result["privilege_approvals"] = _quest_access.pending_approvals()
+    return jsonify(result)
+
+
+@app.route("/api/admin/quests/claims/<claim_id>/review", methods=["POST"])
+@rate_limit(20, 60)
+def admin_quests_review_claim(claim_id: str):
+    user, err = _require_quest_admin("queue", "queue")
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(_admin_review_quest_claim(
+            claim_id,
+            body.get("action"),
+            _quest_actor(user),
+            body.get("reason"),
+        ))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/le-tickets/<ticket_id>/paid", methods=["POST"])
+@rate_limit(20, 60)
+def admin_quests_le_paid(ticket_id: str):
+    user, err = _require_quest_admin("queue", "queue")
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(_admin_mark_quest_le_paid(ticket_id, _quest_actor(user), body.get("note")))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/override", methods=["POST"])
+@rate_limit(20, 60)
+def admin_quests_override():
+    user, err = _require_quest_admin("quests", "quests")
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+    try:
+        return jsonify(_admin_quest_override_grant(
+            str(body.get("discord_id") or "").strip(),
+            str(body.get("quest_id") or "").strip(),
+            body.get("reward_choice"),
+            _quest_actor(user),
+            body.get("note"),
+        ))
+    except _QuestError as exc:
+        return jsonify({"error": exc.message}), exc.status
+
+
+@app.route("/api/admin/quests/logs")
+@rate_limit(60)
+def admin_quests_logs():
+    _, err = _require_quest_admin("logs")
+    if err:
+        return err
+    return jsonify(_admin_query_quest_logs(request.args))
+
+
+@app.route("/api/admin/quests/players")
+@rate_limit(60)
+def admin_quests_players():
+    _, err = _require_quest_admin("users")
+    if err:
+        return err
+    return jsonify({"players": _admin_quest_players()})
+
+
+def _quest_target_role_level(discord_id):
+    if _is_owner_user({"id": discord_id}):
+        return 3
+    try:
+        response = requests.get(
+            f"{DISCORD_API}/guilds/{DISCORD_GUILD_ID}/members/{discord_id}",
+            headers={"Authorization": f"Bot {DISCORD_TOKEN}"}, timeout=10,
+        )
+        if response.ok:
+            member = response.json()
+            identity = dict(member.get("user") or {}, id=discord_id, nick=member.get("nick"))
+            return 3 if _is_owner_user(identity) else _quest_role_level(member.get("roles") or [])
+    except (requests.RequestException, ValueError):
+        pass
+    return None
+
+
+def _quest_target_snapshot(discord_id, role_level, access=None):
+    access = access if access is not None else _quest_access.get_access(discord_id)
+    if role_level >= 3:
+        level = 3
+    elif access["override_level"] is not None:
+        level = int(access["override_level"])
+    else:
+        level = min(role_level, int(access["approved_level"]))
+    return {
+        "default_rank_level": role_level,
+        "rank_level": level,
+        "permission_override_level": access["override_level"],
+        "board_banned": bool(access["board_banned"]),
+        "admin_banned": bool(access["admin_banned"]),
+    }
+
+
+@app.route("/api/admin/quests/users")
+@rate_limit(10)
+def admin_quests_users():
+    user, err = _require_quest_admin("users")
+    if err:
+        return err
+    users = _admin_quest_players(include_all=True)
+    role_map = {}
+    known_ids = {str(player.get("discord_id") or "") for player in users}
+    try:
+        after = "0"
+        while DISCORD_TOKEN and DISCORD_GUILD_ID:
+            response = requests.get(
+                f"{DISCORD_API}/guilds/{DISCORD_GUILD_ID}/members",
+                params={"limit": 1000, "after": after},
+                headers={"Authorization": f"Bot {DISCORD_TOKEN}"}, timeout=10,
+            )
+            if not response.ok:
+                break
+            members = response.json()
+            for member in members:
+                discord_user = member.get("user") or {}
+                did = str(discord_user.get("id") or "")
+                if did:
+                    identity = dict(discord_user, nick=member.get("nick"))
+                    role_map[did] = 3 if _is_owner_user(identity) else _quest_role_level(member.get("roles"))
+                    if did not in known_ids and (is_guild_member(member.get("roles") or []) or role_map[did]):
+                        users.append({
+                            "uuid": "discord:" + did, "discord_id": did,
+                            "username": member.get("nick") or discord_user.get("global_name") or discord_user.get("username") or did,
+                            "quest_points": 0, "badge": "No Badge", "claims": 0,
+                            "completed": 0, "pending": 0, "history": [],
+                        })
+                        known_ids.add(did)
+            if len(members) < 1000:
+                break
+            after = members[-1]["user"]["id"]
+    except (requests.RequestException, ValueError, KeyError):
+        pass
+    access_map = _quest_access.get_all_access()
+    for player in users:
+        did = str(player.get("discord_id") or "")
+        if did:
+            verified = did in role_map
+            role_level = role_map.get(did, 3 if _is_owner_user({"id": did}) else 0)
+            player.update(_quest_target_snapshot(did, role_level, access_map.get(did) or {
+                "approved_level": 0, "override_level": None, "board_banned": 0, "admin_banned": 0,
+            }))
+            player["roles_verified"] = verified
+    level, _ = _quest_user_level(user)
+    return jsonify({"users": users, "actor_rank_level": level, "can_manage_permissions": level >= 2})
+
+
+def _quest_user_management_target(discord_id):
+    user, err = _require_quest_admin("users", "users")
+    if err:
+        return None, None, err
+    actor_level, _ = _quest_user_level(user)
+    if actor_level < 2:
+        return None, None, (jsonify({"error": "Parliament rank required"}), 403)
+    if str(user.get("id") or "") == discord_id or _is_owner_user({"id": discord_id}):
+        return None, None, (jsonify({"error": "Cannot change your own or the owner's access"}), 403)
+    role_level = _quest_target_role_level(discord_id)
+    if role_level is None:
+        return None, None, (jsonify({"error": "Unable to verify the user's Discord roles"}), 503)
+    target = _quest_target_snapshot(discord_id, role_level)
+    if max(role_level, target["rank_level"]) >= actor_level:
+        return None, None, (jsonify({"error": "Cannot manage a user at your rank or above"}), 403)
+    return user, target, None
+
+
+@app.route("/api/admin/quests/users/<discord_id>/permissions", methods=["POST"])
+@rate_limit(10)
+def admin_quests_set_permissions(discord_id):
+    user, target, err = _quest_user_management_target(discord_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    level = None
+    if not body.get("reset"):
+        try:
+            level = int(body.get("level"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Permission level is required"}), 400
+        actor_level, _ = _quest_user_level(user)
+        if level < 0 or level > 2 or level >= actor_level:
+            return jsonify({"error": "You can only assign a level below your own"}), 403
+    _quest_access.set_permission(discord_id, level, _quest_actor(user))
+    return jsonify({"ok": True, **_quest_target_snapshot(discord_id, target["default_rank_level"])})
+
+
+@app.route("/api/admin/quests/users/<discord_id>/ban", methods=["POST"])
+@rate_limit(10)
+def admin_quests_set_ban(discord_id):
+    user, _, err = _quest_user_management_target(discord_id)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    scope = body.get("scope")
+    banned = body.get("banned")
+    reason = str(body.get("reason") or "").strip()[:200]
+    if scope not in ("board", "admin") or not isinstance(banned, bool):
+        return jsonify({"error": "A valid ban scope and status are required"}), 400
+    if banned and not reason:
+        return jsonify({"error": "Reason is required"}), 400
+    _quest_access.set_ban(discord_id, scope, banned, reason, _quest_actor(user))
+    label = "quest board" if scope == "board" else "manage quests"
+    message = f"Your {label} access has been {'removed' if banned else 'restored'} by {_quest_actor(user)}."
+    if reason:
+        message += f" Reason: {reason}"
+    _dm_in_background(discord_id, message)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/admin/quests/privilege-approvals/<approval_id>/<decision>", methods=["POST"])
+@rate_limit(10)
+def admin_quests_resolve_privilege(approval_id, decision):
+    user, err = _require_login()
+    if err:
+        return err
+    if not _is_owner_user(user):
+        return jsonify({"error": "Only the owner can review permission requests"}), 403
+    if decision not in ("approve", "reject"):
+        return jsonify({"error": "Invalid decision"}), 400
+    if decision == "approve":
+        approval = next((entry for entry in _quest_access.pending_approvals() if entry["id"] == approval_id), None)
+        if approval:
+            role_level = _quest_target_role_level(approval["discord_id"])
+            if role_level is None:
+                return jsonify({"error": "Unable to verify the user's Discord roles"}), 503
+            if role_level < approval["requested_level"]:
+                return jsonify({"error": "The user's Discord roles no longer match this request"}), 409
+    result = _quest_access.resolve_approval(approval_id, decision == "approve", _quest_actor(user))
     return jsonify(result), 200 if result.get("ok") else 400
 
 
@@ -11402,6 +11954,7 @@ _publish_route_registry()
 
 if __name__ == "__main__":
     _auction_worker_on = start_auction_close_worker()
+    start_weekly_quest_announcement_worker()
     print()
     print("  ESI Routes Service")
     print("  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")

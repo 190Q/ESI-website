@@ -380,21 +380,21 @@ select.ie-input { cursor: pointer; }
   margin-top: 2px;
   border-top: 1px solid var(--border);
 }
-#saItemTable.ie-item-table { container-type: inline-size; }
+:is(#saItemTable, #qaQuestTable).ie-item-table { container-type: inline-size; }
 .ie-item-table .sa-row                    { grid-template-columns: 24px 1.8fr 1.4fr 0.6fr 0.8fr 0.6fr 0.7fr 1.5fr; }
 .ie-item-table.ie-item-table--ro .sa-row  { grid-template-columns: 24px 2.3fr 1.8fr 0.8fr 1.1fr 0.8fr 1.0fr; }
 #saLogBody .sa-log-table { container-type: inline-size; }
 .su-table { container-type: inline-size; }
 @container (max-width: 960px) {
-  #saItemTable.ie-item-table .sa-row.sa-header.ie-row-cols,
-  #saItemTable.ie-item-table .sa-header { display: none !important; }
-  #saItemTable.ie-item-table .sa-row {
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row.sa-header.ie-row-cols,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-header { display: none !important; }
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row {
     display: block;
     padding: 0;
     gap: 0;
     border-radius: 0;
   }
-  #saItemTable.ie-item-table .sa-row > span {
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
@@ -403,8 +403,8 @@ select.ie-input { cursor: pointer; }
     padding: 8px 12px;
     border-bottom: 1px solid rgba(var(--gold-rgb), 0.08);
   }
-  #saItemTable.ie-item-table .sa-row > span:last-child { border-bottom: none; }
-  #saItemTable.ie-item-table .sa-row > span::before {
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span:last-child { border-bottom: none; }
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span::before {
     content: attr(data-label);
     font-family: var(--font-heading);
     font-size: 0.64rem;
@@ -414,28 +414,28 @@ select.ie-input { cursor: pointer; }
     flex-shrink: 0;
     padding-top: 2px;
   }
-  #saItemTable.ie-item-table .sa-row > .sa-item-name,
-  #saItemTable.ie-item-table .sa-row > .sa-item-id,
-  #saItemTable.ie-item-table .sa-row > .sa-status-on,
-  #saItemTable.ie-item-table .sa-row > .sa-status-off {
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > .sa-item-name,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > .sa-item-id,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > .sa-status-on,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > .sa-status-off {
     margin-left: auto;
     text-align: right;
   }
-  #saItemTable.ie-item-table .sa-row > span[data-label="Type"] > *,
-  #saItemTable.ie-item-table .sa-row > span[data-label="Active"] > *,
-  #saItemTable.ie-item-table .sa-row > span[data-label="Stock"] > * { margin-left: auto; }
-  #saItemTable.ie-item-table .sa-row > span[data-label="Category"] {
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span[data-label="Type"] > *,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span[data-label="Active"] > *,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span[data-label="Stock"] > * { margin-left: auto; }
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span[data-label="Category"] {
     flex-wrap: wrap;
     justify-content: flex-end;
   }
-  #saItemTable.ie-item-table .sa-row > span[data-label="Category"]::before,
-  #saItemTable.ie-item-table .sa-row > .sa-actions-cell::before { margin-right: auto; }
-  #saItemTable.ie-item-table .sa-row > .sa-actions-cell {
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > span[data-label="Category"]::before,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > .sa-actions-cell::before { margin-right: auto; }
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > .sa-actions-cell {
     justify-content: flex-end;
     flex-wrap: wrap;
     gap: 6px;
   }
-  #saItemTable.ie-item-table .sa-row > .sa-grip { justify-content: flex-end; }
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row > .sa-grip { justify-content: flex-end; }
   #saLogBody .sa-log-table .sa-row.sa-header,
   #saLogBody .sa-log-table .sa-header { display: none !important; }
   #saLogBody .sa-log-table .sa-row.sa-log-row {
@@ -587,8 +587,8 @@ select.ie-input { cursor: pointer; }
   .su-table .sa-row.su-user-row > .su-manage-cell--empty { display: none; }
 }
 @media (max-width: 960px) {
-  #saItemTable.ie-item-table .sa-row.sa-header.ie-row-cols,
-  #saItemTable.ie-item-table .sa-header { display: none !important; }
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-row.sa-header.ie-row-cols,
+  :is(#saItemTable, #qaQuestTable).ie-item-table .sa-header { display: none !important; }
   #saLogBody .sa-log-table .sa-row.sa-header,
   #saLogBody .sa-log-table .sa-header { display: none !important; }
   .su-table .sa-row.sa-header.su-row,

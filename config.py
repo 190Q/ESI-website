@@ -82,6 +82,7 @@ _SHOP_DB                = os.path.join(_WEBSITE_DATA_DIR, "databases", "shop.db"
 _CEMETERY_DB            = os.path.join(_WEBSITE_DATA_DIR, "databases", "cemetery.db")
 _ANALYTICS_DB           = os.path.join(_WEBSITE_DATA_DIR, "databases", "analytics.db")
 _GUILD_INFO_DB          = os.path.join(_WEBSITE_DATA_DIR, "databases", "guild_info.db")
+_QUESTS_DB              = os.path.join(_WEBSITE_DATA_DIR, "databases", "quests.db")
 _TERRITORY_DB           = os.path.join(_WEBSITE_DATA_DIR, "databases", "territory_history.db")
 _FRONTEND_METRIC_MASKS_JSON = os.path.join(_WEBSITE_DATA_DIR, "frontend_metric_masks.json")
 _MEDALS_JSON              = os.path.join(_WEBSITE_DATA_DIR, "medals.json")
@@ -259,6 +260,7 @@ _DISCORD_ENV_TARGETS = {
             "server_id": "1442126799369670770",
             "forum_channel_id": "1514643396013330482",
         },
+        "quest_announcement_channel_id": "1516496360629862430",
         "cycle_announcement": {
             "server_id": "1442126799369670770",
             "announcement_channel_id": "1516496360629862430",
@@ -281,6 +283,7 @@ _DISCORD_ENV_TARGETS = {
             "server_id": "554418045397762048",
             "forum_channel_id": "1381289736903065662",
         },
+        "quest_announcement_channel_id": "1380986002419748905",
         "cycle_announcement": {
             "server_id": "554418045397762048",
             "announcement_channel_id": "555195480271880212",
@@ -301,6 +304,7 @@ _DISCORD_ENV_TARGETS = {
 
 _ACTIVE_DISCORD_TARGETS = _DISCORD_ENV_TARGETS["dev" if DEV_MODE else "prod"]
 _DEV_SERVER_ID = _DISCORD_ENV_TARGETS["dev"]["parliament_member_check_server_id"]
+_QUEST_ANNOUNCEMENT_ROLE_ID = "1054877074491453510"
 
 # End-of-cycle EP announcement targets
 _CYCLE_ANNOUNCEMENT = dict(_ACTIVE_DISCORD_TARGETS["cycle_announcement"])
@@ -320,6 +324,7 @@ _STAFF_ROLE_DEFS = [
 # Events-panel roles
 _ROLE_PRIDE             = "683448131148447929"
 _ROLE_EVENT_MANAGER     = "1390342794056569033"
+_ROLE_QUEST_MASTER      = "1457500571807383622"
 
 # Non-guild roles
 _ROLE_VETERAN = "914422269802070057"
@@ -341,6 +346,8 @@ _EVENTS_ACCESS     = {_ROLE_PRIDE, _ROLE_EVENT_MANAGER, _ROLE_PARLIAMENT}
 _EVENTS_MANAGE_ANY = {_ROLE_EVENT_MANAGER, _ROLE_PARLIAMENT}
 # Roles that reveal the Guild Info management page in the client nav
 _GUILD_INFO_ACCESS = {_ROLE_PARLIAMENT, _ROLE_EMPEROR}
+# Quest board management (create/edit/review/override)
+_QUEST_MANAGE_ACCESS = {_ROLE_QUEST_MASTER, _ROLE_PARLIAMENT, _ROLE_VALAENDOR}
 
 # Discord badge roles colour
 _BADGE_ROLES_COLOUR = {
@@ -696,6 +703,7 @@ _CLIENT_CONFIG = {
         "eventsAccess":    list(_EVENTS_ACCESS),
         "eventsManageAny": list(_EVENTS_MANAGE_ANY),
         "guildInfoAccess": list(_GUILD_INFO_ACCESS),
+        "questManageAccess": list(_QUEST_MANAGE_ACCESS),
         "creatorApplyRoles": [_ROLE_CITIZEN],
     },
     "staffRoles": [],

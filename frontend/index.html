@@ -58,6 +58,7 @@
       if (f === 'shop' && p[1] === 'studio') panel = 'creator-studio';
       if (f === 'guild' && p[1] === 'info') panel = 'guild-info';
       if (f === 'guild' && p[1] === 'health') panel = 'guild-health';
+      if (f === 'quests' && p[1] === 'manage') panel = 'quests-admin';
       if (panel !== 'player') {
         css += '#panel-player.panel.active{display:none!important}';
         css += '#panel-' + panel + '.panel{display:block!important;flex:1!important}';
@@ -115,6 +116,7 @@
               var n = JSON.parse(nc);
               if (n.creatorStudio) css += '#creatorStudioNavItem{display:list-item!important}';
               if (n.shopAdmin) css += '#shopAdminNavItem{display:list-item!important}';
+              if (n.questsAdmin) css += '#questsAdminNavItem{display:list-item!important}';
               if (n.guildInfo) css += '#guildInfoNavItem{display:list-item!important}';
               if (n.manage) {
                 css += '#manageSection{display:block!important}';
