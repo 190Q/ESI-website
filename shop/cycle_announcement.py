@@ -505,6 +505,10 @@ def _build_cycle_message(ended_cycle_id: int, target: dict) -> tuple[str, dict]:
             f"The new cycle started on <t:{int(new_start.timestamp())}:F> and will conclude on <t:{int(new_end.timestamp())}:F>.",
             f"If you bought a custom role colour, you have until <t:{custom_role_colour_deadline_ts}:F> to buy it again before the role is removed.",
             "",
+            f"**Rune Refunds**",
+            f"If you've done any graids in the past cycle, you are eligible for rune refunds up to a certain amount of graids a day!",
+            f"Contact any HR member ingame to receive your runes, and check https://discord.com/channels/554418045397762048/1580268536188899339 for more info!",
+            "",
             rng.choice(
                 [
                     "Happy shopping, everyone :D",
