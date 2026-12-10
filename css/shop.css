@@ -750,6 +750,11 @@
   -webkit-line-clamp: 2;
   max-height: 3em;
 }
+.shop-seller {
+  color: var(--text-muted-warm);
+  font-size: 0.8rem;
+  margin-bottom: 8px;
+}
 
 /* Metadata row (price, stock, type badge) */
 .shop-card-meta {

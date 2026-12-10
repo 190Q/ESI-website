@@ -227,6 +227,25 @@ class CreatorShopBrowserTests(unittest.TestCase):
         self.assertEqual(self.cart, [], self.calls)
         self.assertEqual(self.errors, [])
 
+    def test_seller_appears_between_description_and_price(self):
+        self.bin_items[1].update(description="Item details", seller_name="ShopCreator")
+        self.auctions[0].update(item_description="Auction details", seller_name="AuctionCreator")
+        page = self.page
+        page.locator("#panel-shop").evaluate("el => el.classList.add('active')")
+        for selector, description, seller, price in (
+            ("[data-item-id='normal-bin']", "Item details", "ShopCreator", "10 EP"),
+            ("[data-auction-id='a1']", "Auction details", "AuctionCreator", "15 EP"),
+        ):
+            card = page.locator(".shop-card" + selector)
+            card.click()
+            modal = page.locator("#shopModal")
+            for contents in (card.inner_text(), modal.inner_text()):
+                attribution = "Sold by " + seller
+                self.assertLess(contents.index(description), contents.index(attribution))
+                self.assertLess(contents.index(attribution), contents.index(price))
+            modal.locator(".modal-close").click()
+        self.assertEqual(self.errors, [])
+
     def test_shop_description_follows_selected_variant(self):
         self.bin_items[1].update(
             description="Default details",

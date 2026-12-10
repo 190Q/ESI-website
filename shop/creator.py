@@ -1255,6 +1255,16 @@ def _resolve_creator_username(discord_id: str) -> str:
     return discord_id
 
 
+def item_seller_name(item: dict, names: dict) -> str:
+    creator_id = item.get("creator_discord_id")
+    if not creator_id:
+        return "Empire of Sindria"
+    if creator_id not in names:
+        name = _resolve_creator_username(creator_id)
+        names[creator_id] = name if name != creator_id else "Unknown creator"
+    return names[creator_id]
+
+
 # Creator's own items
 def get_creator_items(discord_id: str) -> dict:
     """Return the calling creator's own items and any pending item requests."""

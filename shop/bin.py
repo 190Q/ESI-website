@@ -132,11 +132,13 @@ def list_bin_items(user_roles: list, discord_id: str,
     }
 
     enriched = []
+    from shop.creator import item_seller_name
+    seller_names = {}
     for item in bin_items:
         cd = check_cooldown(mc_uuid, item) if mc_uuid else {
             "on_cooldown": False, "cooldown_ends_at": None,
         }
-        enriched.append({**item, **cd})
+        enriched.append({**item, **cd, "seller_name": item_seller_name(item, seller_names)})
 
     # Full item order (all types) so the frontend can interleave auctions
     item_order = [i["id"] for i in all_items if "id" in i]

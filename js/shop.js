@@ -90,6 +90,9 @@
   function detailDescription(text) {
     return text ? '<div class="detail-full-desc">' + renderShopDescription(text) + '</div>' : '';
   }
+  function sellerLine(item) {
+    return item.seller_name ? '<div class="shop-seller">Sold by ' + esc(item.seller_name) + '</div>' : '';
+  }
   function num(n) { return Number(n || 0).toLocaleString(); }
   function disabledMessage() {
     var msg = String(_shopDisabledMessage || '').trim();
@@ -1455,6 +1458,7 @@
     html += '<div class="shop-card-name">' + esc(item.name) + '</div>';
     html += '<div class="shop-card-divider"><span class="shop-card-divider-icon">' + _svg.diamond + '</span></div>';
     html += '<div class="shop-card-desc">' + renderShopDescription(itemDescription(item), true) + '</div>';
+    if (!isDonate) html += sellerLine(item);
     if (isDonate) {
       html += '<div class="shop-card-meta"><span class="shop-card-price">1 LE = ' + _DONATE_LE_TO_EP + ' EP</span>';
       html += '<span class="shop-card-badge shop-card-badge--any">Earns Dirty EP</span>';
@@ -1531,6 +1535,7 @@
     html += '<div class="shop-card-name">' + esc(a.item_name) + '</div>';
     html += '<div class="shop-card-divider"><span class="shop-card-divider-icon">\u2726</span></div>';
     html += '<div class="shop-card-desc shop-card-desc--short">' + renderShopDescription(a.item_description, true) + '</div>';
+    html += sellerLine(a);
     html += isActive
       ? '<div class="auction-timer" data-auction-ends="' + endsMs + '"></div>'
       : '<div class="auction-timer auction-timer--closed">Auction ended</div>';
@@ -1768,6 +1773,8 @@
     } else { _mSelIdx = null; }
     var _mEff = _mIsMultiV && _mSelIdx != null ? _mVariants[_mSelIdx] : item;
 
+    html += detailDescription(itemDescription(item, _mVariants[_mSelIdx]));
+    html += sellerLine(item);
     html += '<div class="detail-meta-row">';
     if (_mIsMultiV) {
       var _mLowest = Math.min.apply(null, _mVariants.map(function (v) { return v.price || 0; }));
@@ -1808,7 +1815,6 @@
       html += '</div>';
     }
 
-    html += detailDescription(itemDescription(item, _mVariants[_mSelIdx]));
     var btnLabel = 'Add to Cart';
     // For multi-variant, disabled state is per-variant
     var _effStock = _mIsMultiV && _mSelIdx != null ? _mVariants[_mSelIdx].stock : item.stock;
@@ -1940,6 +1946,7 @@
     html += _catBadges(auction.item_category);
     html += '<div class="shop-modal-title">' + esc(auction.item_name) + '</div>';
     html += detailDescription(auction.item_description);
+    html += sellerLine(auction);
 
     html += '<div class="detail-divider"><span class="detail-divider-icon">' + _svg.diamond + '</span></div>';
 

@@ -349,7 +349,9 @@ def list_auctions(discord_id: str, user_roles: list | None = None,
     now_iso = now.isoformat()
     cutoff = (now - _td(hours=48)).isoformat()
 
+    from shop.creator import item_seller_name
     auctions = []
+    seller_names = {}
     if os.path.isfile(_SHOP_DB):
         try:
             conn = sqlite3.connect(_SHOP_DB, timeout=5)
@@ -409,6 +411,7 @@ def list_auctions(discord_id: str, user_roles: list | None = None,
                     "item_name":        item.get("name", ""),
                     "item_image":       (item.get("images") or [""])[0],
                     "item_description": item.get("description", ""),
+                    "seller_name":      item_seller_name(item, seller_names),
                     "current_highest_bid": row["current_highest_bid"],
                     "current_highest_bidder_uuid": row["current_highest_bidder_uuid"],
                     "status":           row["status"],
