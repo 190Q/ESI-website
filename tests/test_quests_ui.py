@@ -104,7 +104,10 @@ class QuestBrowserTests(unittest.TestCase):
             elif path == "/api/admin/quests/users" and self.admin_users is not None:
                 response = {"users": self.admin_users}
             elif path == "/api/admin/quests" and request.method == "GET":
-                response = {"quests": [self.quest] + self.extra_quests, "metrics": [{"key": "wars", "label": "Wars"}]}
+                response = {"quests": [self.quest] + self.extra_quests, "metrics": [
+                    {"key": "wars", "label": "Wars"},
+                    {"key": "guild_raids_notg", "label": "Guild raids: NOTG"},
+                ]}
             elif path == "/api/admin/quests/queue":
                 response = {"pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "First quest",
                                                 "base_ep": 0, "le_amount": 4, "reward_choice": "ep_le",
@@ -155,13 +158,14 @@ class QuestBrowserTests(unittest.TestCase):
         page.locator("#qaTags").press("Enter")
         self.assertEqual(page.locator(".ie-tag-pill").count(), 1)
         page.locator("#qaMetric + .cs-trigger").click()
-        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Wars").click()
+        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Guild raids: NOTG").click()
         page.locator("#qa-metric_target").fill("3")
         page.locator("[name=once_only] + .settings-toggle-track").click()
         page.locator("#qaQuestForm [type=submit]").click()
         page.locator("#qaCreateBtn").wait_for()
         created = [data for method, path, data in self.calls if method == "POST" and path == "/api/admin/quests"][-1]
-        self.assertEqual((created["tags"], created["metric_key"], created["metric_target"]), (["testing"], "wars", "3"))
+        self.assertEqual((created["tags"], created["metric_key"], created["metric_target"]),
+                         (["testing"], "guild_raids_notg", "3"))
         self.assertTrue(created["once_only"])
         self.assertTrue({"id", "status", "verification", "ep_per_le", "image_url"}.isdisjoint(created))
 

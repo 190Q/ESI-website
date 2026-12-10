@@ -9,6 +9,7 @@ import sqlite3
 import uuid as _uuid_mod
 from contextlib import closing
 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+from functools import lru_cache
 from pathlib import Path
 
 from config import (
@@ -27,10 +28,19 @@ _HR_RANKS = {"strategist", "chief", "owner"}
 _CADENCES = {"weekly", "monthly", "static"}
 _STATUSES = {"draft", "active", "archived"}
 _CLAIM_BLOCKING = {"pending", "rewarding"}
+_GUILD_RAID_COLUMNS = {
+    "guild_raids_total": ("total_graids", "Guild raids"),
+    "guild_raids_notg": ("grootslangs", "Guild raids: NOTG"),
+    "guild_raids_nol": ("orphions_nexus", "Guild raids: NOL"),
+    "guild_raids_tcc": ("canyon_colossus", "Guild raids: TCC"),
+    "guild_raids_tna": ("nameless_anomaly", "Guild raids: TNA"),
+}
+_GUILD_RAID_TYPES = ("canyon_colossus", "orphions_nexus", "grootslangs", "nameless_anomaly")
 _METRIC_COLUMNS = {
     "wars": ("wars", "Wars"),
     "dungeons_total": ("dungeons_total", "Dungeons"),
     "raids_total": ("raids_total", "Raids"),
+    **_GUILD_RAID_COLUMNS,
     "mobs_killed": ("mobs_killed", "Mobs killed"),
     "chests_found": ("chests_found", "Chests found"),
     "world_events": ("world_events", "World events"),
@@ -217,30 +227,34 @@ def _snapshot_files() -> list[Path]:
     return files
 
 
-def _metric_at_or_before(uuid: str, metric_key: str, when: _dt | None) -> int | None:
-    col = (_METRIC_COLUMNS.get(metric_key) or (None, None))[0]
-    if not col or not uuid:
-        return None
-    files = _snapshot_files()
+def _snapshot_index(files: list[Path], when: _dt | None) -> int | None:
     if not files:
         return None
-    chosen = None
     if when is None:
-        chosen = files[-1]
-    else:
-        target_ts = when.timestamp()
-        for path in files:
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
-                continue
-            if mtime <= target_ts + 120:
-                chosen = path
-            else:
-                break
-        if chosen is None:
-            # window starts before oldest snapshot: use earliest available
-            chosen = files[0]
+        return len(files) - 1
+    chosen = None
+    target_ts = when.timestamp()
+    for index, path in enumerate(files):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime <= target_ts + 120:
+            chosen = index
+        else:
+            break
+    return chosen if chosen is not None else 0
+
+
+def _metric_at_or_before(uuid: str, metric_key: str, when: _dt | None) -> int | None:
+    col = (_METRIC_COLUMNS.get(metric_key) or (None, None))[0]
+    if not col or not uuid or metric_key in _GUILD_RAID_COLUMNS:
+        return None
+    files = _snapshot_files()
+    index = _snapshot_index(files, when)
+    if index is None:
+        return None
+    chosen = files[index]
     try:
         conn = sqlite3.connect(f"file:{chosen}?mode=ro", uri=True, timeout=5)
         row = conn.execute(
@@ -253,6 +267,104 @@ def _metric_at_or_before(uuid: str, metric_key: str, when: _dt | None) -> int | 
         return int(row[0])
     except (sqlite3.Error, OSError, TypeError, ValueError):
         return None
+
+
+@lru_cache(maxsize=16384)
+def _read_guild_raid_snapshot(path: str, uuid: str, modified: int, size: int):
+    try:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(guild_raid_stats)")}
+            if not {"username", "uuid", "total_graids"} <= columns:
+                return None
+            raid_columns = ", ".join(col if col in columns else "NULL" for col in _GUILD_RAID_TYPES)
+            row = conn.execute(
+                f"SELECT username, total_graids, {raid_columns} "
+                "FROM guild_raid_stats WHERE LOWER(uuid) = LOWER(?) LIMIT 1",
+                (uuid,),
+            ).fetchone()
+            if not row:
+                return None
+            values = tuple(int(value) if value is not None else None for value in row[1:])
+            if any(value is not None and value < 0 for value in values):
+                return None
+
+            offset = 0
+            offset_columns = {item[1] for item in conn.execute("PRAGMA table_info(graid_fault_offsets)")}
+            if offset_columns:
+                if "offset" not in offset_columns or not {"uuid", "username"} & offset_columns:
+                    return None
+                offset_row = None
+                if "uuid" in offset_columns:
+                    offset_row = conn.execute(
+                        "SELECT offset FROM graid_fault_offsets WHERE LOWER(uuid) = LOWER(?) LIMIT 1",
+                        (uuid,),
+                    ).fetchone()
+                if not offset_row and "username" in offset_columns and row[0]:
+                    offset_row = conn.execute(
+                        "SELECT offset FROM graid_fault_offsets WHERE LOWER(username) = LOWER(?) LIMIT 1",
+                        (row[0],),
+                    ).fetchone()
+                if offset_row:
+                    offset = int(offset_row[0] or 0)
+                    if offset < 0:
+                        return None
+            return values, offset
+    except (TypeError, ValueError):
+        return None
+
+
+def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
+    if not uuid or start is None:
+        return None, None, False
+    files = _snapshot_files()
+    start_index = _snapshot_index(files, start)
+    if start_index is None:
+        return None, None, False
+    col = _GUILD_RAID_COLUMNS[metric][0]
+    value_index = 0 if col == "total_graids" else _GUILD_RAID_TYPES.index(col) + 1
+    start_val = end_val = previous = previous_offset = previous_raw = previous_applied = None
+    reliable = True
+    for index in range(start_index, len(files)):
+        path = files[index]
+        try:
+            stat = path.stat()
+            sample = _read_guild_raid_snapshot(str(path), uuid.lower(), stat.st_mtime_ns, stat.st_size)
+        except (sqlite3.Error, OSError):
+            sample = None
+        if sample is None:
+            if index in (start_index, len(files) - 1):
+                reliable = False
+            continue
+        values, offset = sample
+        value = values[value_index]
+        if value_index == 0:
+            if value == 0 and all(item is None for item in values[1:]):
+                value = None
+            if value is not None:
+                applied = 0 < offset < value
+                if previous_raw is not None and (
+                    value < previous_raw
+                    or offset < previous_offset
+                    or (offset == previous_offset and applied != previous_applied)
+                ):
+                    reliable = False
+                previous_raw = value
+                previous_applied = applied
+                if applied:
+                    value -= offset
+        elif previous_offset is not None and offset != previous_offset:
+            reliable = False
+        if value_index != 0 or value is not None:
+            previous_offset = offset
+        if index == start_index:
+            start_val = value
+        if index == len(files) - 1:
+            end_val = value
+        if value is not None:
+            if previous is not None and value < previous:
+                reliable = False
+            previous = value
+    return start_val, end_val, reliable and start_val is not None and end_val is not None
 
 
 def _player_rank(uuid: str) -> str:
@@ -276,9 +388,16 @@ def _progress_for_quest(quest: dict, uuid: str) -> dict:
         return {"available": False, "current": 0, "target": 0, "ratio": 0, "complete": False}
     metric = quest.get("metric_key") or ""
     target = int(quest.get("metric_target") or 0)
-    start_val = _metric_at_or_before(uuid, metric, _parse_iso(quest.get("starts_at")))
-    end_val = _metric_at_or_before(uuid, metric, None)
-    if start_val is None or end_val is None:
+    start = _parse_iso(quest.get("starts_at"))
+    if metric in _GUILD_RAID_COLUMNS:
+        if start is None and quest.get("cadence") == "static":
+            start = _parse_iso(quest.get("created_at"))
+        start_val, end_val, reliable = _guild_raid_progress_values(uuid, metric, start)
+    else:
+        start_val = _metric_at_or_before(uuid, metric, start)
+        end_val = _metric_at_or_before(uuid, metric, None)
+        reliable = start_val is not None and end_val is not None
+    if not reliable:
         return {
             "available": False,
             "current": 0,

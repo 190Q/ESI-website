@@ -1,0 +1,178 @@
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from quests import service
+
+START = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)
+
+
+class GuildRaidQuestTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for target, value in (
+            ("quests.db._QUESTS_DB", str(self.root / "quests.db")),
+            ("quests.db._init_done", False),
+            ("quests.service._API_TRACKING_DIR", str(self.root)),
+            ("quests.service._QUEST_PROGRESS_DB", str(self.root / "quest_progress.db")),
+        ):
+            mocked = patch(target, value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        service._read_guild_raid_snapshot.cache_clear()
+        self.addCleanup(service._read_guild_raid_snapshot.cache_clear)
+
+    def snapshot(self, time, total, tcc, nol, notg, tna, *, offset=None, normal_raids=0):
+        stamp = datetime.fromisoformat(time).replace(tzinfo=UTC)
+        folder = self.root / stamp.strftime("api_%d-%m-%Y")
+        folder.mkdir(exist_ok=True)
+        path = folder / f"ESI_{stamp.strftime('%H%M%S')}.db"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute(
+                "CREATE TABLE guild_raid_stats (username TEXT, uuid TEXT, total_graids INTEGER, "
+                "canyon_colossus INTEGER, orphions_nexus INTEGER, grootslangs INTEGER, nameless_anomaly INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO guild_raid_stats VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("Player", "PLAYER-A", total, tcc, nol, notg, tna),
+            )
+            conn.execute("CREATE TABLE player_stats (uuid TEXT, raids_total INTEGER)")
+            conn.execute("INSERT INTO player_stats VALUES (?, ?)", ("PLAYER-A", normal_raids))
+            if offset is not None:
+                conn.execute("CREATE TABLE graid_fault_offsets (username TEXT, uuid TEXT, offset INTEGER)")
+                conn.execute("INSERT INTO graid_fault_offsets VALUES (?, ?, ?)", ("Player", "PLAYER-A", offset))
+            conn.commit()
+        os.utime(path, (stamp.timestamp(), stamp.timestamp()))
+        return path
+
+    def progress(self, metric, target=1):
+        return service._progress_for_quest({
+            "verification": "tracked", "metric_key": metric, "metric_target": target,
+            "cadence": "static", "created_at": START.isoformat(),
+        }, "player-a")
+
+    def test_metric_options_and_individual_progress(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, normal_raids=500)
+        self.snapshot("2026-12-07T14:05:00", 27, 2, 5, 13, 7, normal_raids=501)
+        expected = {
+            "guild_raids_total": 7,
+            "guild_raids_notg": 3,
+            "guild_raids_nol": 2,
+            "guild_raids_tcc": 0,
+            "guild_raids_tna": 2,
+        }
+        options = {option["key"]: option["label"] for option in service.get_metric_options()}
+        self.assertEqual(set(expected) - set(options), set())
+        for metric, delta in expected.items():
+            with self.subTest(metric=metric):
+                progress = self.progress(metric, target=2)
+                self.assertTrue(progress["available"])
+                self.assertEqual(progress["current"], delta)
+                self.assertEqual(progress["complete"], delta >= 2)
+
+        ordinary = service._progress_for_quest({
+            "verification": "tracked", "metric_key": "raids_total", "metric_target": 2,
+            "starts_at": START.isoformat(),
+        }, "player-a")
+        self.assertEqual(ordinary["current"], 1)
+        self.assertFalse(ordinary["complete"])
+
+    def test_creation_editing_and_automatic_claim(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5)
+        self.snapshot("2026-12-07T14:05:00", 23, 2, 3, 13, 5)
+        payload = {
+            "title": "NOTG quest", "cadence": "static", "metric_key": "guild_raids_notg",
+            "metric_target": 4,
+        }
+        with patch.object(service, "_ISO", return_value=START.isoformat()), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")), \
+             patch.object(service, "_grant_rewards", return_value={}), \
+             patch.object(service, "_send_reward_notifications"):
+            quest = service.admin_upsert_quest(payload, "Manager")["quest"]
+            self.assertEqual((quest["verification"], quest["metric_label"]), ("tracked", "Guild raids: NOTG"))
+            service.admin_set_quest_active(quest["id"], "active", "Manager")
+            board = service.get_player_board("123")["quests"][0]
+            self.assertEqual((board["progress"]["current"], board["can_claim"]), (3, False))
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quest["id"], "ep_le")
+            edited = service.admin_upsert_quest(dict(payload, metric_target=3), "Manager", quest["id"])["quest"]
+            self.assertEqual((edited["metric_key"], edited["metric_target"]), ("guild_raids_notg", 3))
+            self.assertTrue(service.get_player_board("123")["quests"][0]["can_claim"])
+            claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
+            self.assertEqual((claim["status"], claim["progress_start"], claim["progress_end"]), ("rewarded", 10, 13))
+            self.assertEqual(claim["progress_delta"], 3)
+
+    def test_recurring_quests_use_their_cycle_start(self):
+        self.snapshot("2026-12-01T13:59:00", 10, 2, 3, 1, 4)
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5)
+        self.snapshot("2026-12-07T14:05:00", 23, 2, 3, 13, 5)
+        now = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+        for cadence, expected in (("weekly", 3), ("monthly", 12)):
+            with self.subTest(cadence=cadence):
+                quest = service._effective_quest({
+                    "verification": "tracked", "metric_key": "guild_raids_notg",
+                    "metric_target": 1, "cadence": cadence,
+                }, now)
+                progress = service._progress_for_quest(quest, "player-a")
+                self.assertTrue(progress["available"])
+                self.assertEqual(progress["current"], expected)
+
+    def test_offsets_correct_total_and_block_specific_raids(self):
+        self.snapshot("2026-12-07T13:59:00", 100, 10, 10, 30, 10, offset=10)
+        self.snapshot("2026-12-07T14:05:00", 154, 10, 10, 32, 10, offset=60)
+        total = self.progress("guild_raids_total", target=4)
+        self.assertEqual((total["available"], total["current"], total["complete"]), (True, 4, True))
+        self.assertFalse(self.progress("guild_raids_notg")["available"])
+        with patch.object(service, "_ISO", return_value=START.isoformat()), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")):
+            quest = service.admin_upsert_quest({
+                "title": "NOTG fault", "cadence": "static",
+                "metric_key": "guild_raids_notg", "metric_target": 1,
+            }, "Manager")["quest"]
+            service.admin_set_quest_active(quest["id"], "active", "Manager")
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quest["id"], "ep_le")
+        self.snapshot("2026-12-07T14:10:00", 160, 10, 10, 35, 10, offset=10)
+        self.assertFalse(self.progress("guild_raids_notg")["available"])
+        self.assertFalse(self.progress("guild_raids_total")["available"])
+
+    def test_missing_breakdowns_and_intermediate_resets_cannot_complete(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5)
+        self.snapshot("2026-12-07T14:05:00", 0, None, None, None, None)
+        self.assertFalse(self.progress("guild_raids_notg")["available"])
+        self.assertFalse(self.progress("guild_raids_total")["available"])
+        self.snapshot("2026-12-07T14:10:00", 21, 2, 3, 2, 5)
+        self.snapshot("2026-12-07T14:15:00", 40, 2, 3, 15, 5)
+        progress = self.progress("guild_raids_notg")
+        self.assertFalse(progress["available"])
+        self.assertFalse(progress["complete"])
+
+    def test_missing_old_snapshot_column_does_not_change_total_tracking(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5)
+        latest = self.snapshot("2026-12-07T14:05:00", 23, 2, 3, 13, 5)
+        modified = latest.stat().st_mtime
+        with closing(sqlite3.connect(latest)) as conn:
+            conn.execute("ALTER TABLE guild_raid_stats DROP COLUMN grootslangs")
+            conn.commit()
+        os.utime(latest, (modified, modified))
+        self.assertFalse(self.progress("guild_raids_notg")["available"])
+        total = self.progress("guild_raids_total", target=3)
+        self.assertEqual((total["available"], total["current"]), (True, 3))
+
+    def test_temporary_snapshot_read_failure_is_retried(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5)
+        self.snapshot("2026-12-07T14:05:00", 23, 2, 3, 13, 5)
+        with patch.object(service.sqlite3, "connect", side_effect=sqlite3.OperationalError("busy")):
+            self.assertFalse(self.progress("guild_raids_notg")["available"])
+        self.assertTrue(self.progress("guild_raids_notg")["complete"])
+
+
+if __name__ == "__main__":
+    unittest.main()
