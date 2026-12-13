@@ -9049,12 +9049,44 @@ def discord_scheduled_event():
 
 # guild stats
 
+def _current_guild_queue():
+    path = os.path.join(_DATA_FOLDER, "guild_member_queue.json")
+    unavailable = {"total": None, "timestamp": None}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            queue = json.load(handle)
+            modified = os.fstat(handle.fileno()).st_mtime
+    except (OSError, ValueError):
+        return unavailable
+
+    if isinstance(queue, list):
+        total = len(queue)
+    elif isinstance(queue, dict):
+        veteran = queue.get("veteran", [])
+        normal = queue.get("normal", [])
+        if not isinstance(veteran, list) or not isinstance(normal, list):
+            return unavailable
+        total = len(veteran) + len(normal)
+    else:
+        return unavailable
+    return {"total": total, "timestamp": _dt.fromtimestamp(modified, _tz.utc).isoformat()}
+
+
+@app.route("/api/guild/queue")
+@rate_limit(60)
+def guild_queue():
+    resp = jsonify(_current_guild_queue())
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/api/guild/stats")
 @rate_limit(60)
 def guild_stats():
+    queue_total = _current_guild_queue()["total"]
     latest_db = _get_latest_api_db()
     if not latest_db:
-        return jsonify({})
+        return jsonify({"queueTotal": queue_total})
     try:
         conn = _sqlite3.connect(latest_db, check_same_thread=False)
         row = conn.execute("""
@@ -9066,15 +9098,6 @@ def guild_stats():
                 ROUND(SUM(playtime) / 3600.0)
             FROM player_stats
         """).fetchone()
-        queue_total = 0
-        try:
-            queue_row = conn.execute(
-                "SELECT total_count FROM queue_stats ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            if queue_row and queue_row[0] is not None:
-                queue_total = max(0, int(round(_safe_number(queue_row[0]))))
-        except Exception:
-            queue_total = 0
         conn.close()
         return jsonify({
             "mobsKilled":      int(row[0] or 0),
@@ -9347,19 +9370,6 @@ def guild_statistics():
         except _sqlite3.OperationalError:
             pass
 
-        queue_now = {"total": 0, "timestamp": None}
-        try:
-            qrow = conn.execute(
-                "SELECT total_count, timestamp FROM queue_stats ORDER BY rowid DESC LIMIT 1"
-            ).fetchone()
-            if qrow:
-                queue_now = {
-                    "total":     max(0, int(qrow[0] or 0)),
-                    "timestamp": qrow[1],
-                }
-        except _sqlite3.OperationalError:
-            pass
-
         conn.close()
     except Exception as exc:
         resp = jsonify({"available": False, "error": str(exc)})
@@ -9514,7 +9524,7 @@ def guild_statistics():
         "available":     True,
         "members":       members,
         "guild_raid_invalid_days": invalid_graid_days,
-        "queue":         {"current": queue_now, "history": queue_history},
+        "queue":         {"current": _current_guild_queue(), "history": queue_history},
         "joins":         joins,
         "leaves":        leaves,
         "member_count":  len(members),

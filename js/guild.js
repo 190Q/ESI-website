@@ -280,6 +280,8 @@
   }
   let guildLoaded = false;
   var _guildStatsTotalsP = null;
+  var _currentGuildQueue = null;
+  var _guildQueueRefreshPending = false;
 
   const GUILD_VIEWS = ['global', 'logs', 'snipes', 'statistics'];
   let _activeGuildView = 'global';
@@ -389,8 +391,31 @@
     }
     if (document.getElementById('panel-guild').classList.contains('active')) {
       scheduleGuildViewLabelCompaction();
+      refreshGuildQueue();
     }
   }).observe(document.getElementById('panel-guild'), { attributes: true, attributeFilter: ['class'] });
+
+  function refreshGuildQueue() {
+    if (!guildLoaded || document.hidden || _guildQueueRefreshPending ||
+        !document.getElementById('panel-guild').classList.contains('active')) return;
+    _guildQueueRefreshPending = true;
+    fetch('/api/guild/queue', { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
+      .catch(function () { return { total: null, timestamp: null }; })
+      .then(function (queue) {
+        _guildQueueRefreshPending = false;
+        _currentGuildQueue = queue;
+        var value = document.getElementById('guildQueueValue');
+        if (value) value.textContent = fmt(queue.total);
+        if (guildStatsState.data && guildStatsState.data.queue) {
+          guildStatsState.data.queue.current = queue;
+          renderStatsQueue(guildStatsState.data.queue);
+        }
+      });
+  }
+
+  setInterval(refreshGuildQueue, 60000);
+  document.addEventListener('visibilitychange', refreshGuildQueue);
 
   /* api */
   async function apiFetch(path) {
@@ -1043,7 +1068,7 @@
         { label: 'Guild Level',     val: fmt(data.level) + (data.xpPercent != null ? `  <span style="color:var(--text-faint);font-size:0.8em">(${data.xpPercent}%)</span>` : '') },
         { label: 'Members',          val: `${fmt(members.total || flatMembers.length)}` },
         { label: 'Online Now',       val: fmt(onlineCount) },
-        { label: 'Queue',            val: totals.queueTotal      != null ? fmt(totals.queueTotal)      : 'N/A' },
+        { label: 'Queue',            val: _currentGuildQueue ? fmt(_currentGuildQueue.total) : fmt(totals.queueTotal) },
         { label: 'Total Wars',       val: fmt(data.wars) },
         { label: 'Guild Raids',      val: fmt(raidsAgg.total) },
         { label: 'Founded',          val: fmtDate(data.created) },
@@ -1056,7 +1081,7 @@
       stats.forEach(s => {
         const el = document.createElement('div');
         el.className = 'stat-list-row';
-        el.innerHTML = `<span class="stat-list-label">${s.label}</span><span class="stat-list-value">${s.val}</span>`;
+        el.innerHTML = `<span class="stat-list-label">${s.label}</span><span class="stat-list-value"${s.label === 'Queue' ? ' id="guildQueueValue"' : ''}>${s.val}</span>`;
         statsGrid.appendChild(el);
       });
     });
@@ -2196,6 +2221,7 @@
         renderGuildStatisticsUnavailable();
         throw new Error('Statistics not available');
       }
+      if (_currentGuildQueue && data.queue) data.queue.current = _currentGuildQueue;
       guildStatsState.data = data;
       guildStatsState.loaded = true;
       buildGuildStatsRankChips();
@@ -2509,10 +2535,10 @@
     const weeklyMean = totals.length ? statsAverage(weeklyChunk(totals, 7)) : 0;
     const median = statsMedian(totals);
     const max = totals.length ? Math.max.apply(null, totals) : 0;
-    const current = (queue.current && Number(queue.current.total)) || 0;
+    const current = queue.current ? fmt(queue.current.total) : 'N/A';
     wrap.innerHTML =
       '<div class="guild-stats-grid">' +
-        statsCell('Current', current.toLocaleString()) +
+        statsCell('Current', current) +
         statsCell('Avg / day',    statsFmt(dailyAvg, 1)) +
         statsCell('Avg / week',   statsFmt(weeklyMean, 1)) +
         statsCell('Median / day', statsFmt(median, 1)) +
@@ -2864,7 +2890,7 @@
             guildLevel: fmt(data.level) + (data.xpPercent != null ? ` (${data.xpPercent}%)` : ''),
             members: fmt(totalMembers),
             onlineNow: fmt(onlineCount),
-            queue: statsTotals.queueTotal != null ? fmt(statsTotals.queueTotal) : 'N/A',
+            queue: _currentGuildQueue ? fmt(_currentGuildQueue.total) : fmt(statsTotals.queueTotal),
             totalWars: fmt(data.wars),
             guildRaids: fmt(raidsAgg.total),
             founded: fmtDate(data.created),
@@ -2960,9 +2986,9 @@
       const weeklyMean = totals.length ? statsAverage(weeklyChunk(totals, 7)) : 0;
       const queueMedian = statsMedian(totals);
       const queueMax = totals.length ? Math.max.apply(null, totals) : 0;
-      const currentQueue = (queue.current && Number(queue.current.total)) || 0;
+      const currentQueue = queue.current ? fmt(queue.current.total) : 'N/A';
       const queueActivity = {
-        current: currentQueue.toLocaleString(),
+        current: currentQueue,
         avgPerDay: statsFmt(dailyAvg, 1),
         avgPerWeek: statsFmt(weeklyMean, 1),
         medianPerDay: statsFmt(queueMedian, 1),
