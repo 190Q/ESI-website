@@ -43,7 +43,7 @@ from config import (
     _ROLE_VALAENDOR, _ROLE_PARLIAMENT, _ROLE_CONGRESS, _ROLE_JUROR, _ROLE_CITIZEN,
     _ROLE_GRAND_DUKE, _ROLE_ARCHDUKE, _ROLE_EMPEROR,
     _PARLIAMENT_PLUS, _JUROR_PLUS, _CHIEF_PLUS, _CITIZEN_PLUS,
-    _EVENTS_ACCESS, _EVENTS_MANAGE_ANY, _QUEST_MANAGE_ACCESS,
+    _EVENTS_ACCESS, _EVENTS_MANAGE_ANY, _QUEST_MANAGE_ACCESS, _QUEST_HR_ACCESS,
     _GUILD_INFO_SERVER_ID, _GUILD_INFO_FORUM_CHANNEL_ID,
     _CLIENT_CONFIG,
     _TICKET_GUILD_ID, _STAFF_ROLE_DEFS,
@@ -2747,6 +2747,13 @@ def _quest_user_level(user, *, create_request=True):
     )
 
 
+def _quest_hr_access(user, level, access=None):
+    if level > 0 or not (set(user.get("roles") or []) & _QUEST_HR_ACCESS):
+        return False
+    access = access if access is not None else _quest_access.get_access(user.get("id", ""))
+    return access["override_level"] is None
+
+
 def _quest_effective_maintenance(settings, user, section):
     effective = dict(settings[section])
     fields = _quest_access.BOARD_FIELDS if section == "board" else _quest_access.ADMIN_FIELDS
@@ -2757,6 +2764,10 @@ def _quest_effective_maintenance(settings, user, section):
     )
     if settings["enabled"] or not applies:
         effective.update(dict.fromkeys(fields, True))
+    if section == "admin" and user and _quest_hr_access(user, level):
+        effective.update(dict.fromkeys(
+            ("allow_quest_edit", "show_logs_tab", "show_users_tab", "allow_user_edit"), False,
+        ))
     return effective
 
 
@@ -2781,16 +2792,20 @@ def _require_quest_admin(scope=None, action=None):
     user, err = _require_login()
     if err:
         return None, err
-    if not _is_owner_user(user) and _quest_access.get_access(user.get("id", ""))["admin_banned"]:
+    access = _quest_access.get_access(user.get("id", ""))
+    if not _is_owner_user(user) and access["admin_banned"]:
         return None, (jsonify({"error": "You have been banned from manage quests"}), 403)
     level, pending = _quest_user_level(user)
-    if level <= 0:
+    hr_access = _quest_hr_access(user, level, access)
+    if level <= 0 and not hr_access:
         message = "Your quest management privileges are pending owner approval" if pending else "Insufficient permissions"
         return None, (jsonify({"error": message}), 403)
+    if hr_access and (scope not in ("quests", "queue") or action not in (None, "le")):
+        return None, (jsonify({"error": "Insufficient permissions"}), 403)
     settings = _quest_effective_maintenance(_quest_access.get_settings(), user, "admin")
     scope_flag = {"quests": "show_quests_tab", "queue": "show_queue_tab",
                   "logs": "show_logs_tab", "users": "show_users_tab"}.get(scope)
-    action_flag = {"quests": "allow_quest_edit", "queue": "allow_queue_actions",
+    action_flag = {"quests": "allow_quest_edit", "queue": "allow_queue_actions", "le": "allow_queue_actions",
                    "users": "allow_user_edit"}.get(action)
     if not settings["admin_visible"] or (scope_flag and not settings[scope_flag]) or (
         action_flag and not settings[action_flag]
@@ -2902,12 +2917,14 @@ def admin_quests_state():
     access = _quest_access.get_access(user.get("id", ""))
     owner = _is_owner_user(user)
     level, pending = _quest_user_level(user, create_request=owner or not access["admin_banned"])
+    hr_access = _quest_hr_access(user, level, access)
     settings = _quest_access.get_settings()
     _maybe_notify_quest_maintenance_eta()
     return jsonify({
         "ok": True,
-        "can_manage": bool(level and (owner or not access["admin_banned"])),
+        "can_manage": bool((level or hr_access) and (owner or not access["admin_banned"])),
         "level": level,
+        "le_only": hr_access,
         "privilege_pending": pending,
         "admin_banned": bool(access["admin_banned"]) and not owner,
         "board_banned": bool(access["board_banned"]) and not owner,
@@ -3021,22 +3038,25 @@ def admin_quests_queue():
     result = _admin_quest_queue()
     if _is_owner_user(user):
         result["privilege_approvals"] = _quest_access.pending_approvals()
+    elif _quest_hr_access(user, _quest_user_level(user, create_request=False)[0]):
+        result["pending_claims"] = []
     return jsonify(result)
 
 
-def _queued_quest_claim(claim_id):
+def _queued_quest_claim(claim_id, *, include_pending=True):
     queue = _admin_quest_queue()
-    claim = next((item for item in queue["pending_claims"] if item["id"] == claim_id), None)
+    claim = next((item for item in queue["pending_claims"] if item["id"] == claim_id), None) if include_pending else None
     return claim or next((item for item in queue["le_tickets"] if item["claim_id"] == claim_id), None)
 
 
 @app.route("/api/admin/quests/claims/<claim_id>/proof")
 @rate_limit(60)
 def admin_quests_claim_proof(claim_id):
-    _, err = _require_quest_admin("queue")
+    user, err = _require_quest_admin("queue")
     if err:
         return err
-    claim = _queued_quest_claim(claim_id)
+    hr_access = _quest_hr_access(user, _quest_user_level(user, create_request=False)[0])
+    claim = _queued_quest_claim(claim_id, include_pending=not hr_access)
     if not claim or claim.get("progress_delta") is None:
         return jsonify({"error": "Queued automatic proof not found"}), 404
     fields = ("username", "quest_title", "progress_metric_key", "progress_metric_label", "progress_metric_inferred",
@@ -3049,10 +3069,11 @@ def admin_quests_claim_proof(claim_id):
 @app.route("/api/admin/quests/claims/<claim_id>/proof-file")
 @rate_limit(120)
 def admin_quests_claim_proof_file(claim_id):
-    _, err = _require_quest_admin("queue")
+    user, err = _require_quest_admin("queue")
     if err:
         return err
-    claim = _queued_quest_claim(claim_id)
+    hr_access = _quest_hr_access(user, _quest_user_level(user, create_request=False)[0])
+    claim = _queued_quest_claim(claim_id, include_pending=not hr_access)
     match = _re.fullmatch(r"/uploads/([a-f0-9]{16}_[\w.-]+)", (claim or {}).get("proof_url") or "", _re.I)
     if not match:
         return jsonify({"error": "Queued proof file not found"}), 404
@@ -3095,7 +3116,7 @@ def admin_quests_review_claim(claim_id: str):
 @app.route("/api/admin/quests/le-tickets/<ticket_id>/paid", methods=["POST"])
 @rate_limit(20, 60)
 def admin_quests_le_paid(ticket_id: str):
-    user, err = _require_quest_admin("queue", "queue")
+    user, err = _require_quest_admin("queue", "le")
     if err:
         return err
     body = request.get_json(silent=True) or {}
@@ -3158,13 +3179,14 @@ def _quest_target_role_level(discord_id, identity=None):
             if identity is not None:
                 identity["username"] = (member.get("nick") or member_identity.get("global_name")
                                         or member_identity.get("username"))
+                identity["hr_role"] = bool(set(member.get("roles") or []) & _QUEST_HR_ACCESS)
             return 3 if _is_owner_user(member_identity) else _quest_role_level(member.get("roles") or [])
     except (requests.RequestException, ValueError):
         pass
     return None
 
 
-def _quest_target_snapshot(discord_id, role_level, access=None):
+def _quest_target_snapshot(discord_id, role_level, access=None, *, hr_role=False):
     access = access if access is not None else _quest_access.get_access(discord_id)
     if role_level >= 3:
         level = 3
@@ -3176,6 +3198,8 @@ def _quest_target_snapshot(discord_id, role_level, access=None):
         "default_rank_level": role_level,
         "rank_level": level,
         "permission_override_level": access["override_level"],
+        "hr_role": hr_role,
+        "hr_access": bool(hr_role and level == 0 and access["override_level"] is None),
         "board_banned": bool(access["board_banned"]),
         "admin_banned": bool(access["admin_banned"]),
     }
@@ -3189,6 +3213,7 @@ def admin_quests_users():
         return err
     users = _admin_quest_players(include_all=True)
     role_map = {}
+    hr_roles = set()
     known_ids = {str(player.get("discord_id") or "") for player in users}
     try:
         after = "0"
@@ -3207,6 +3232,8 @@ def admin_quests_users():
                 if did:
                     identity = dict(discord_user, nick=member.get("nick"))
                     role_map[did] = 3 if _is_owner_user(identity) else _quest_role_level(member.get("roles"))
+                    if set(member.get("roles") or []) & _QUEST_HR_ACCESS:
+                        hr_roles.add(did)
                     if did not in known_ids and (is_guild_member(member.get("roles") or []) or role_map[did]):
                         users.append({
                             "uuid": "discord:" + did, "discord_id": did,
@@ -3228,7 +3255,7 @@ def admin_quests_users():
             role_level = role_map.get(did, 3 if _is_owner_user({"id": did}) else 0)
             player.update(_quest_target_snapshot(did, role_level, access_map.get(did) or {
                 "approved_level": 0, "override_level": None, "board_banned": 0, "admin_banned": 0,
-            }))
+            }, hr_role=did in hr_roles))
             player["roles_verified"] = verified
     level, _ = _quest_user_level(user)
     return jsonify({"users": users, "actor_rank_level": level, "can_manage_permissions": level >= 2})
@@ -3247,7 +3274,7 @@ def _quest_user_management_target(discord_id):
     role_level = _quest_target_role_level(discord_id, identity)
     if role_level is None:
         return None, None, (jsonify({"error": "Unable to verify the user's Discord roles"}), 503)
-    target = _quest_target_snapshot(discord_id, role_level)
+    target = _quest_target_snapshot(discord_id, role_level, hr_role=identity.get("hr_role", False))
     target.update(identity)
     if max(role_level, target["rank_level"]) >= actor_level:
         return None, None, (jsonify({"error": "Cannot manage a user at your rank or above"}), 403)
@@ -3271,7 +3298,9 @@ def admin_quests_set_permissions(discord_id):
         if level < 0 or level > 2 or level >= actor_level:
             return jsonify({"error": "You can only assign a level below your own"}), 403
     _quest_access.set_permission(discord_id, level, _quest_actor(user), target.get("username"))
-    return jsonify({"ok": True, **_quest_target_snapshot(discord_id, target["default_rank_level"])})
+    return jsonify({"ok": True, **_quest_target_snapshot(
+        discord_id, target["default_rank_level"], hr_role=target.get("hr_role", False),
+    )})
 
 
 @app.route("/api/admin/quests/users/<discord_id>/ban", methods=["POST"])

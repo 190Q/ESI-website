@@ -58,6 +58,7 @@
   }
 
   function permissionName(level) {
+    if (Number(level) === 0.5) return 'HR';
     return ['None', 'Quest Manager', 'Parliament', 'Owner'][Number(level)] || 'None';
   }
 
@@ -365,7 +366,7 @@
       panel.innerHTML =
         '<div class="panel-header">' +
           '<h1 class="panel-title">Manage Quests</h1>' +
-          '<p class="panel-subtitle">Create and review quests. Weekly resets are Monday 14:00 UTC; monthly resets are the first at 14:00 UTC.</p>' +
+          '<p class="panel-subtitle" id="qaSubtitle"></p>' +
         '</div>' +
         '<div class="sa-state-banner" id="qaStateBanner"></div>' +
         '<div class="shop-tabs" id="qaTabs">' + tabs.map(function (tab) {
@@ -383,6 +384,9 @@
         });
       });
     }
+    document.getElementById('qaSubtitle').textContent = adminInfo && adminInfo.le_only
+      ? 'View quests and manage LE payouts. Weekly resets are Monday 14:00 UTC; monthly resets are the first at 14:00 UTC.'
+      : 'Create and review quests. Weekly resets are Monday 14:00 UTC; monthly resets are the first at 14:00 UTC.';
     var visibleTabs = tabs.filter(function (tab) { return canShow(tab[0]); });
     if (!canShow(activeTab) && visibleTabs.length) activeTab = visibleTabs[0][0];
     writeTabToUrl();
@@ -408,12 +412,13 @@
     var content = document.getElementById('qaContent');
     var quests = state.quests || [];
     var editable = canEdit('quests');
+    var viewable = !!(adminInfo && adminInfo.le_only);
     content.innerHTML =
       (editable ? '<div class="qa-list-toolbar"><button class="shop-modal-btn shop-modal-btn--confirm" id="qaCreateBtn">+ New Quest</button></div>' : '') +
-      (quests.length ? '<div class="sa-table ie-item-table qa-quest-table' + (editable ? '' : ' ie-item-table--ro') +
+      (quests.length ? '<div class="sa-table ie-item-table qa-quest-table' + (editable || viewable ? '' : ' ie-item-table--ro') +
       '" id="qaQuestTable"><div class="sa-row sa-header ie-row-cols">' +
       '<span></span><span>Name</span><span>ID</span><span>Cadence</span><span>Schedule</span><span>Rewards</span><span>Status</span>' +
-      (editable ? '<span>Controls</span>' : '') + '</div>' +
+      (editable || viewable ? '<span>Controls</span>' : '') + '</div>' +
       quests.map(function (quest) {
         var schedule = quest.cadence === 'static'
           ? 'Static quest'
@@ -430,13 +435,17 @@
           '<span data-label="Schedule">' + esc(schedule) + '</span>' +
           '<span data-label="Rewards">' + window.QuestArt.rewardText(quest) + ' | ' +
           Number(quest.quest_points || 0).toLocaleString('en-GB') + ' points</span>' +
-          '<span data-label="Status"><select class="sa-filter-input" ' + (editable ? '' : 'disabled ') + 'aria-label="Status for ' + esc(quest.title) +
+          '<span data-label="Status">' + (editable ? '<select class="sa-filter-input" aria-label="Status for ' + esc(quest.title) +
           '" data-qa-status="' + esc(quest.id) + '">' + options([
             { value: 'draft', label: 'Draft' }, { value: 'active', label: 'Active' }, { value: 'archived', label: 'Archived' },
-          ], quest.status) + '</select></span>' +
+          ], quest.status) + '</select>' : esc(String(quest.status || '').replace(/^./, function (letter) {
+            return letter.toUpperCase();
+          }))) + '</span>' +
           (editable ? '<span class="sa-actions-cell" data-label="Controls">' +
           '<button class="sa-action-btn ie-edit-btn" data-qa-edit="' + esc(quest.id) + '">Edit</button>' +
-          '<button class="sa-action-btn sa-action-btn--danger" data-qa-delete="' + esc(quest.id) + '">Delete</button></span>' : '') +
+          '<button class="sa-action-btn sa-action-btn--danger" data-qa-delete="' + esc(quest.id) + '">Delete</button></span>' :
+          viewable ? '<span class="sa-actions-cell" data-label="Controls"><button class="sa-action-btn" data-qa-view="' +
+          esc(quest.id) + '">View</button></span>' : '') +
         '</div>';
       }).join('') + '</div>' : '<div class="shop-empty">No quests created yet.</div>');
     var create = document.getElementById('qaCreateBtn');
@@ -490,6 +499,13 @@
       button.addEventListener('click', function () {
         var id = button.getAttribute('data-qa-edit');
         openQuestEditor((state.quests || []).find(function (quest) { return quest.id === id; }) || null);
+      });
+    });
+    content.querySelectorAll('[data-qa-view]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var id = button.getAttribute('data-qa-view');
+        var quest = (state.quests || []).find(function (item) { return item.id === id; });
+        if (quest) openQuestEditor(quest, true);
       });
     });
     content.querySelectorAll('[data-qa-status]').forEach(function (select) {
@@ -580,6 +596,8 @@
     var claims = state.queue.pending_claims || [];
     var tickets = state.queue.le_tickets || [];
     var approvals = state.queue.privilege_approvals || [];
+    var leOnly = !!(adminInfo && adminInfo.le_only);
+    if (leOnly) queueFilter = 'rewards';
     var items = claims.map(function (claim) { return { type: 'claims', data: claim }; })
       .concat(tickets.map(function (ticket) { return { type: 'rewards', data: ticket }; }))
       .concat(approvals.map(function (approval) { return { type: 'permissions', data: approval }; }));
@@ -587,7 +605,7 @@
       var comparison = (a.data.created_at || '').localeCompare(b.data.created_at || '');
       return queueSort === 'oldest' ? comparison : -comparison;
     });
-    var filters = [
+    var filters = leOnly ? [['rewards', 'LE rewards', tickets.length]] : [
       ['all', 'All', items.length],
       ['claims', 'Claims', claims.length],
       ['rewards', 'LE rewards', tickets.length],
@@ -756,7 +774,8 @@
             '<span class="su-priv-cell" data-label="Privileges"><span class="su-status su-status--priv-' +
               (player.rank_level >= 3 ? 'owner' : !isDefault ? 'override' : player.rank_level >= 2 ? 'parliament' : player.rank_level >= 1 ? 'chief' : 'default') +
               '" title="' + (isDefault ? 'Default privilege level' : 'Custom privilege override') + '">' +
-              esc(player.roles_verified === false ? 'Unverified' : player.rank_level ? permissionName(player.rank_level) : 'Default') + '</span></span>' +
+              esc(player.roles_verified === false ? 'Unverified' : player.hr_access ? 'HR' :
+                player.rank_level ? permissionName(player.rank_level) : 'Default') + '</span></span>' +
             '<span class="su-manage-cell' + (canManage ? '' : ' su-manage-cell--empty') + '" data-label="Manage">' + (canManage ?
               '<button class="su-manage-btn su-perm-btn" data-qa-permissions="' + esc(player.uuid) + '" title="Edit permissions" aria-label="Edit permissions">' + userIcons.permissions + '</button>' +
               '<button class="su-manage-btn" data-qa-manage="' + esc(player.uuid) + '" title="Manage user" aria-label="Manage user">' + userIcons.gear + '</button>' : '') +
@@ -840,12 +859,14 @@
   }
 
   function openPlayerPermissions(player, pending) {
-    var current = Number(player.rank_level || 0);
+    var current = player.hr_access ? 0.5 : Number(player.rank_level || 0);
     var defaultLevel = Number(player.default_rank_level || 0);
+    if (!defaultLevel && player.hr_role) defaultLevel = 0.5;
     var isDefault = player.permission_override_level == null;
     var maxLevel = Math.min(2, Number((adminInfo || {}).level || 0) - 1);
     var selected = pending == null ? current : pending;
-    var hints = ['No Manage Quests access', 'Quest management access', 'Full quest administration'];
+    var hints = { 0: 'No Manage Quests access', 0.5: 'View quests and manage LE payouts',
+      1: 'Quest management access', 2: 'Full quest administration' };
     openModal('<button class="modal-close" data-qa-modal-close aria-label="Close">&times;</button>' +
       '<div class="shop-modal-title">Edit permissions \u00b7 ' + esc(player.username || player.discord_id) + '</div>' +
       '<div class="shop-modal-body su-perm-body"><div class="su-manage-section">' +
@@ -853,7 +874,8 @@
       '<div><span class="su-perm-summary-label">Current</span><strong id="qaPermCurrent"></strong></div>' +
       '<div><span class="su-perm-summary-label">Default</span><strong>' + esc(permissionName(defaultLevel)) + '</strong></div>' +
       '<div><span class="su-perm-summary-label">Source</span><strong id="qaPermSource"></strong></div></div>' +
-      '<div class="su-perm-chips" id="qaPermChips">' + [0, 1, 2].filter(function (level) {
+      '<div class="su-perm-chips" id="qaPermChips">' + [0, 0.5, 1, 2].filter(function (level) {
+        if (level === 0.5 && !(player.hr_role && (defaultLevel === 0.5 || current === 0.5))) return false;
         return level <= maxLevel;
       }).map(function (level) {
         return '<button type="button" class="su-perm-chip' + (level === defaultLevel ? ' su-perm-chip--default' : '') +
@@ -898,7 +920,7 @@
     }
     document.getElementById('qaSavePermission').addEventListener('click', function () {
       if (selected === current) return;
-      confirmPermission(selected === defaultLevel && !isDefault);
+      confirmPermission((selected === defaultLevel || selected === 0.5) && !isDefault);
     });
     document.getElementById('qaResetPermission').addEventListener('click', function () {
       if (defaultLevel > maxLevel) { showToast('Cannot reset to a level above your own.', 'warn'); return; }
@@ -1122,7 +1144,7 @@
     }).join('');
   }
 
-  function openQuestEditor(quest) {
+  function openQuestEditor(quest, viewOnly) {
     var editing = !!quest;
     quest = quest || {
       cadence: 'weekly', base_ep: 40, le_amount: 4, quest_points: 1,
@@ -1148,7 +1170,7 @@
     }
     openModal(
       '<button type="button" class="modal-close" data-qa-modal-close aria-label="Close">&times;</button>' +
-      '<div class="shop-modal-title">' + (editing ? 'Edit Quest' : 'New Quest') + '</div>' +
+      '<div class="shop-modal-title">' + (viewOnly ? 'View Quest' : editing ? 'Edit Quest' : 'New Quest') + '</div>' +
       '<form id="qaQuestForm"><div class="ie-form-scroll">' +
       '<div class="ie-section"><div class="ie-section-title">Basic Info</div><div class="ie-row">' +
       '<div class="ie-field ie-field--wide"><label class="ie-label" for="qaTitle">Title</label>' +
@@ -1160,8 +1182,8 @@
       '<div class="ie-tag-container" id="qaTagContainer"><input id="qaTags" class="ie-tag-ghost" list="qaTagList" ' +
       'placeholder="Type and press Space or Enter"></div><datalist id="qaTagList">' +
       Object.keys(existingTags).sort().map(function (tag) { return '<option value="' + esc(tag) + '">'; }).join('') +
-      '</datalist><div class="ie-hint">Press <code>Space</code> or <code>Enter</code> to add, ' +
-      '<code>Backspace</code> on empty to remove last</div></div>' +
+      '</datalist>' + (viewOnly ? '' : '<div class="ie-hint">Press <code>Space</code> or <code>Enter</code> to add, ' +
+      '<code>Backspace</code> on empty to remove last</div>') + '</div>' +
       '<div class="ie-field ie-field--full"><label class="ie-label" for="qaDescription">Requirement</label>' +
       '<textarea id="qaDescription" name="description" class="ie-input ie-textarea" maxlength="500" rows="4">' +
       esc(quest.description || '') + '</textarea></div></div>' +
@@ -1191,7 +1213,8 @@
       }).join('') + '</div><div class="ie-hint ie-rank-legend">' +
       '<span class="ie-rl-dot" style="background:var(--border)"></span>Neutral (no filter) &ensp;' +
       '<span class="ie-rl-dot" style="background:var(--gold)"></span>Include &ensp;' +
-      '<span class="ie-rl-dot" style="background:var(--danger)"></span>Exclude &ensp;- click to cycle</div></div>' +
+      '<span class="ie-rl-dot" style="background:var(--danger)"></span>Exclude' +
+      (viewOnly ? '' : ' &ensp;- click to cycle') + '</div></div>' +
       '<div class="ie-row"><div class="ie-field"><label class="ie-label" for="qaJoinedFrom">Joined from (UTC)</label>' +
       '<input id="qaJoinedFrom" name="joined_from" class="ie-input" type="date" value="' + esc(quest.joined_from || '') + '"></div>' +
       '<div class="ie-field"><label class="ie-label" for="qaJoinedTo">Joined to (UTC)</label>' +
@@ -1199,10 +1222,11 @@
       '<div class="ie-hint">Dates are inclusive. Leave blank for no restriction. If set, members need a linked account and a known guild join date.</div></div>' +
       '<div class="ie-section"><div class="ie-section-title">Quest Board Preview</div>' +
       '<canvas class="quest-card-image qa-art-preview" data-quest-art="preview" role="img" aria-label="Quest board preview"></canvas>' +
-      (editing ? '</div><div class="ie-section"><button type="button" class="sa-action-btn" data-qa-override="' +
+      (editing && !viewOnly ? '</div><div class="ie-section"><button type="button" class="sa-action-btn" data-qa-override="' +
         esc(quest.id) + '">Grant override</button>' : '') +
-      '</div></div><div class="shop-modal-actions"><button type="button" class="shop-modal-btn shop-modal-btn--cancel" data-qa-modal-close>Cancel</button>' +
-      '<button type="submit" class="shop-modal-btn shop-modal-btn--confirm">Save quest</button></div></form>'
+      '</div></div><div class="shop-modal-actions"><button type="button" class="shop-modal-btn shop-modal-btn--cancel" data-qa-modal-close>' +
+      (viewOnly ? 'Close' : 'Cancel') + '</button>' +
+      (viewOnly ? '' : '<button type="submit" class="shop-modal-btn shop-modal-btn--confirm">Save quest</button>') + '</div></form>'
     );
     var formElement = document.getElementById('qaQuestForm');
     formElement.querySelectorAll('[data-qa-rank]').forEach(function (chip) {
@@ -1221,16 +1245,18 @@
         var pill = document.createElement('span');
         pill.className = 'ie-tag-pill';
         pill.appendChild(document.createTextNode(tag));
-        var remove = document.createElement('button');
-        remove.type = 'button';
-        remove.className = 'ie-tag-x';
-        remove.setAttribute('aria-label', 'Remove ' + tag);
-        remove.textContent = '\u00d7';
-        remove.addEventListener('click', function () { tags.splice(index, 1); renderTags(); });
-        pill.appendChild(remove);
+        if (!viewOnly) {
+          var remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'ie-tag-x';
+          remove.setAttribute('aria-label', 'Remove ' + tag);
+          remove.textContent = '\u00d7';
+          remove.addEventListener('click', function () { tags.splice(index, 1); renderTags(); });
+          pill.appendChild(remove);
+        }
         tagContainer.insertBefore(pill, tagInput);
       });
-      tagInput.placeholder = tags.length ? '' : 'Type and press Space or Enter';
+      tagInput.placeholder = tags.length || viewOnly ? '' : 'Type and press Space or Enter';
     }
     function addTag() {
       var value = tagInput.value.replace(/,/g, '').trim().slice(0, 25);
@@ -1277,6 +1303,13 @@
     formElement.addEventListener('input', updatePreview);
     metric.addEventListener('change', updatePreview);
     updatePreview();
+    if (viewOnly) {
+      formElement.querySelectorAll('input, select, textarea, button:not([data-qa-modal-close])').forEach(function (element) {
+        if (element.tagName === 'TEXTAREA') element.readOnly = true;
+        else element.disabled = true;
+      });
+      return;
+    }
     formElement.addEventListener('submit', function (event) {
       event.preventDefault();
       if (tagInput.value.trim()) addTag();
@@ -1425,7 +1458,8 @@
   }
 
   function markLePaid(id) {
-    var note = window.prompt('Optional fulfilment note:') || '';
+    var note = window.prompt('Optional fulfilment note:');
+    if (note === null) return;
     post('/api/admin/quests/le-tickets/' + encodeURIComponent(id) + '/paid', { note: note })
       .then(function (result) {
         if (!result.ok) throw new Error(result.data.error || 'Unable to mark LE as paid');
@@ -1570,7 +1604,7 @@
       if (window.applyQuestAccess) window.applyQuestAccess(adminInfo, user);
       if (previous) {
         var settingsChanged = JSON.stringify(previous.settings) !== JSON.stringify(adminInfo.settings);
-        var accessChanged = previous.can_manage !== adminInfo.can_manage ||
+        var accessChanged = previous.can_manage !== adminInfo.can_manage || previous.le_only !== adminInfo.le_only ||
           previous.level !== adminInfo.level || previous.admin_banned !== adminInfo.admin_banned ||
           JSON.stringify(previous.effective_admin_settings) !== JSON.stringify(adminInfo.effective_admin_settings);
         if (settingsChanged || accessChanged) {

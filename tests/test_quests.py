@@ -412,6 +412,123 @@ class QuestServiceTests(unittest.TestCase):
             self.assertTrue(routes.admin_quests_reorder.__wrapped__().get_json()["ok"])
             self.assertEqual([quest["id"] for quest in service.admin_list_quests()], [second, first])
 
+    def test_hr_quest_access_is_limited_to_le_payouts(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        from config import _CLIENT_CONFIG, _QUEST_HR_ACCESS, _ROLE_QUEST_MASTER
+
+        quest = service.admin_upsert_quest({"title": "HR access", "cadence": "weekly"}, "Manager")["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        with patch.object(service, "resolve_uuid_for_user", side_effect=lambda did: ("player-" + did, "Player " + did)), \
+             patch.object(service, "_player_rank", return_value="recruit"), \
+             patch.object(service, "admin_adjust_ep", return_value={}), \
+             patch.object(service, "_award_quest_points", return_value={}), \
+             patch.object(service, "_send_quest_card"):
+            paid_claim = service.submit_claim("101", quest["id"], "ep_le", proof_note="Proof")["claim"]
+            pending_claim = service.submit_claim("102", quest["id"], "ep_le", proof_note="Private proof")["claim"]
+            service.admin_review_claim(paid_claim["id"], "approve", "Manager")
+        filename = "0123456789abcdef_proof.png"
+        with open(os.path.join(self.temp.name, filename), "wb") as file:
+            file.write(b"proof")
+        with service.db_conn(write=True) as conn:
+            conn.execute("UPDATE claims SET progress_delta = 1, proof_url = ? WHERE id IN (?, ?)",
+                         ("/uploads/" + filename, paid_claim["id"], pending_claim["id"]))
+        ticket = service.admin_list_queue()["le_tickets"][0]
+        user = {"id": "hr", "username": "Duke", "roles": []}
+
+        with patch.dict(os.environ, {"OWNER": "owner"}), \
+             patch.object(routes, "_require_login", return_value=(user, None)), \
+             patch.object(routes, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(service, "_send_quest_card"):
+            for role in _QUEST_HR_ACCESS:
+                with self.subTest(role=role), routes.app.test_request_context("/api/admin/quests/state"):
+                    user["roles"] = [role]
+                    state = routes.admin_quests_state.__wrapped__().get_json()
+                    self.assertTrue(state["can_manage"])
+                    self.assertTrue(state["le_only"])
+                    self.assertFalse(state["effective_admin_settings"]["allow_quest_edit"])
+                    self.assertFalse(state["effective_admin_settings"]["show_logs_tab"])
+                    self.assertFalse(state["effective_admin_settings"]["show_users_tab"])
+                    self.assertIn(role, _CLIENT_CONFIG["permissions"]["questManageAccess"])
+            self.assertEqual(access.pending_approvals(), [])
+            with routes.app.test_request_context("/api/admin/quests"):
+                self.assertEqual(routes.admin_quests_list.__wrapped__().get_json()["quests"][0]["id"], quest["id"])
+            with routes.app.test_request_context("/api/admin/quests/queue"):
+                queue = routes.admin_quests_queue.__wrapped__().get_json()
+                self.assertEqual(queue["pending_claims"], [])
+                self.assertEqual([entry["id"] for entry in queue["le_tickets"]], [ticket["id"]])
+            for func, args in (
+                (routes.admin_quests_create, ()), (routes.admin_quests_update, (quest["id"],)),
+                (routes.admin_quests_delete, (quest["id"],)), (routes.admin_quests_reorder, ()),
+                (routes.admin_quests_status, (quest["id"],)), (routes.admin_quests_override, ()),
+                (routes.admin_quests_review_claim, (pending_claim["id"],)),
+                (routes.admin_quests_logs, ()), (routes.admin_quests_users, ()),
+                (routes.admin_quests_players, ()), (routes.admin_quests_update_state, ()),
+            ):
+                with self.subTest(endpoint=func.__name__), routes.app.test_request_context("/", method="POST", json={}):
+                    self.assertEqual(func.__wrapped__(*args)[1], 403)
+            with routes.app.test_request_context("/"):
+                self.assertEqual(routes.admin_quests_claim_proof.__wrapped__(pending_claim["id"])[1], 404)
+                self.assertEqual(routes.admin_quests_claim_proof_file.__wrapped__(pending_claim["id"])[1], 404)
+                self.assertEqual(routes.admin_quests_claim_proof.__wrapped__(paid_claim["id"]).status_code, 200)
+                response = routes.admin_quests_claim_proof_file.__wrapped__(paid_claim["id"])
+                self.assertEqual(response.status_code, 200)
+                response.close()
+            access.update_settings({"enabled": False, "admin": {"allow_queue_actions": False}}, "Owner")
+            with routes.app.test_request_context("/", method="POST", json={}):
+                self.assertEqual(routes.admin_quests_le_paid.__wrapped__(ticket["id"])[1], 403)
+            access.update_settings({"enabled": True}, "Owner")
+            with routes.app.test_request_context("/", method="POST", json={"note": "Collected"}):
+                self.assertTrue(routes.admin_quests_le_paid.__wrapped__(ticket["id"]).get_json()["ok"])
+            self.assertEqual(service.admin_list_queue()["le_tickets"], [])
+            with service.db_conn() as conn:
+                self.assertEqual(conn.execute("SELECT status FROM le_tickets WHERE id = ?",
+                                              (ticket["id"],)).fetchone()[0], "paid")
+
+            access.set_permission("hr", 0, "Owner")
+            with routes.app.test_request_context("/api/admin/quests/state"):
+                self.assertFalse(routes.admin_quests_state.__wrapped__().get_json()["can_manage"])
+            access.set_permission("hr", None, "Owner")
+            access.set_ban("hr", "admin", True, "Reason", "Owner")
+            with routes.app.test_request_context("/api/admin/quests"):
+                self.assertEqual(routes.admin_quests_list.__wrapped__()[1], 403)
+            access.set_ban("hr", "admin", False, "", "Owner")
+
+            user["roles"].append(_ROLE_QUEST_MASTER)
+            with routes.app.test_request_context("/api/admin/quests/state"):
+                state = routes.admin_quests_state.__wrapped__().get_json()
+                self.assertTrue(state["privilege_pending"])
+                self.assertTrue(state["le_only"])
+            access.resolve_approval(access.pending_approvals()[0]["id"], True, "Owner")
+            with routes.app.test_request_context("/api/admin/quests/queue"):
+                self.assertEqual(routes.admin_quests_queue.__wrapped__().get_json()["pending_claims"][0]["id"],
+                                 pending_claim["id"])
+            user["roles"] = []
+            with routes.app.test_request_context("/api/admin/quests"):
+                self.assertEqual(routes.admin_quests_list.__wrapped__()[1], 403)
+
+    def test_hr_access_is_reported_in_quest_user_management(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        from config import _ROLE_DUKE
+
+        access.set_permission("manager", 2, "Owner")
+        member = {"user": {"id": "hr", "username": "Duke"}, "roles": [_ROLE_DUKE]}
+        with patch.object(routes, "_require_login", return_value=({"id": "manager", "roles": []}, None)), \
+             patch.object(routes, "_admin_quest_players", return_value=[]), \
+             patch.object(routes, "is_guild_member", return_value=True), \
+             patch.object(routes, "DISCORD_TOKEN", "test"), patch.object(routes, "DISCORD_GUILD_ID", "test"), \
+             patch.object(routes.requests, "get", return_value=Mock(ok=True, json=lambda: [member])):
+            with routes.app.test_request_context("/api/admin/quests/users"):
+                user = routes.admin_quests_users.__wrapped__().get_json()["users"][0]
+                self.assertTrue(user["hr_role"])
+                self.assertTrue(user["hr_access"])
+            access.set_permission("hr", 0, "Owner")
+            with routes.app.test_request_context("/api/admin/quests/users"):
+                user = routes.admin_quests_users.__wrapped__().get_json()["users"][0]
+                self.assertTrue(user["hr_role"])
+                self.assertFalse(user["hr_access"])
+
     def test_permission_requests_preserve_approved_access_and_rejection(self):
         self.assertEqual(access.effective_level("1", "Manager", 1), (0, True))
         first = access.pending_approvals()[0]

@@ -312,6 +312,7 @@ _CYCLE_ANNOUNCEMENT = dict(_ACTIVE_DISCORD_TARGETS["cycle_announcement"])
 _ROLE_GRAND_DUKE = "1396112289832243282"
 _ROLE_ARCHDUKE   = "554514823191199747"
 _ROLE_EMPEROR    = "554506531949772812"
+_ROLE_DUKE       = "591765870272053261"
 
 # Ticket-server staff roles
 _TICKET_GUILD_ID = "1448532791686860923"
@@ -348,6 +349,7 @@ _EVENTS_MANAGE_ANY = {_ROLE_EVENT_MANAGER, _ROLE_PARLIAMENT}
 _GUILD_INFO_ACCESS = {_ROLE_PARLIAMENT, _ROLE_EMPEROR}
 # Quest board management (create/edit/review/override)
 _QUEST_MANAGE_ACCESS = {_ROLE_QUEST_MASTER, _ROLE_PARLIAMENT, _ROLE_VALAENDOR}
+_QUEST_HR_ACCESS = {_ROLE_DUKE, _ROLE_GRAND_DUKE, _ROLE_ARCHDUKE, _ROLE_EMPEROR}
 
 # Discord badge roles colour
 _BADGE_ROLES_COLOUR = {
@@ -703,7 +705,7 @@ _CLIENT_CONFIG = {
         "eventsAccess":    list(_EVENTS_ACCESS),
         "eventsManageAny": list(_EVENTS_MANAGE_ANY),
         "guildInfoAccess": list(_GUILD_INFO_ACCESS),
-        "questManageAccess": list(_QUEST_MANAGE_ACCESS),
+        "questManageAccess": list(_QUEST_MANAGE_ACCESS | _QUEST_HR_ACCESS),
         "creatorApplyRoles": [_ROLE_CITIZEN],
     },
     "staffRoles": [],
@@ -737,7 +739,7 @@ _CLIENT_CONFIG = {
             "fullDesc": "Grand Dukes are members who greatly stand out among their peers. They are promoted to in-game Chiefs, which grants the highest amount of perms save for the Owner. They show great involvement in both war and community and demonstrate exemplary behaviour. This may be a temporary rank to prepare you for Archduke, but depending on the person, it may also be more permanent.",
             "promotion": {"method": "apply", "hint": "Hand-picked or via Grand Duke application.", "formType": "grand_duke"}},
         {
-            "id": "591765870272053261",
+            "id": _ROLE_DUKE,
             "name": "Duke",
             "color": "#35deac",
             "icon": "\u2656",

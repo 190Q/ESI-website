@@ -280,6 +280,78 @@ class QuestBrowserTests(unittest.TestCase):
                             data == {"reason": "Not ready"} for _, path, data in self.calls))
         self.assertEqual(self.errors, [])
 
+    def test_hr_can_view_quests_and_mark_only_le_rewards_paid(self):
+        self.admin_state = {
+            "can_manage": True, "level": 0, "le_only": True, "settings": {"enabled": True},
+            "effective_admin_settings": {
+                "allow_quest_edit": False, "show_logs_tab": False, "show_users_tab": False,
+            },
+        }
+        self.queue = {
+            "pending_claims": [],
+            "le_tickets": [{"id": "ticket", "username": "Bob", "quest_title": "First quest", "le_amount": 4}],
+        }
+        page = self.page
+        page.evaluate("window.questsAdminOnLogin()")
+        page.locator("#qaCreateBtn").wait_for(state="hidden")
+        self.assertTrue(page.locator("[data-qa-quest-row=first]").is_visible())
+        self.assertEqual(page.locator("[data-qa-edit], [data-qa-delete]").count(), 0)
+        self.assertEqual(page.locator("[data-qa-status=first]").count(), 0)
+        self.assertEqual(page.locator("[data-qa-quest-row=first] [data-label=Status]").inner_text(), "Draft")
+        page.locator("[data-qa-view=first]").click()
+        self.assertEqual(page.locator("#qaDescription").input_value(), "Complete a task")
+        self.assertIsNotNone(page.locator("#qaDescription").get_attribute("readonly"))
+        self.assertTrue(page.locator("#qaCadence + .cs-trigger").is_disabled())
+        self.assertEqual(page.locator("#qaQuestForm [type=submit], [data-qa-override]").count(), 0)
+        page.locator("[data-qa-modal-close]").first.click()
+        self.assertTrue(page.locator("[data-qa-tab=logs]").is_hidden())
+        self.assertTrue(page.locator("[data-qa-tab=users]").is_hidden())
+        page.locator("[data-qa-tab=queue]").click()
+        page.locator("[data-qa-paid=ticket]").wait_for()
+        self.assertEqual(page.locator("[data-qa-filter]").count(), 1)
+        self.assertEqual(page.locator("[data-qa-reject], [data-qa-approve]").count(), 0)
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        page.locator("[data-qa-paid=ticket]").click()
+        self.assertFalse(any(path.endswith("/le-tickets/ticket/paid") for _, path, _ in self.calls))
+        page.once("dialog", lambda dialog: dialog.accept("Collected"))
+        with page.expect_response(lambda response: response.url.endswith("/le-tickets/ticket/paid")):
+            page.locator("[data-qa-paid=ticket]").click()
+        self.assertTrue(any(path.endswith("/le-tickets/ticket/paid") and data == {"note": "Collected"}
+                            for _, path, data in self.calls))
+        self.assertEqual(self.errors, [])
+
+    def test_hr_permissions_show_default_and_allow_removal(self):
+        self.admin_state = {"can_manage": True, "level": 3, "settings": {"enabled": True},
+                            "effective_admin_settings": {}}
+        self.admin_users = [{"uuid": "discord:456", "discord_id": "456", "username": "Duke",
+                             "rank_level": 0, "default_rank_level": 0, "hr_role": True, "hr_access": True}]
+        page = self.page
+        page.evaluate("window.questsAdminOnLogin()")
+        page.locator("[data-qa-tab=users]").click()
+        page.locator("[data-qa-permissions='discord:456']").wait_for()
+        self.assertEqual(page.locator("[data-qa-player='discord:456'] [data-label=Privileges]").inner_text(), "HR")
+        page.locator("[data-qa-permissions='discord:456']").click()
+        self.assertEqual(page.locator("#qaPermCurrent").inner_text(), "HR")
+        self.assertIn("View quests and manage LE payouts", page.locator("[data-qa-perm-level='0.5']").inner_text())
+        page.locator("[data-qa-perm-level='0']").click()
+        page.locator("#qaSavePermission").click()
+        self.admin_users[0].update(hr_access=False, permission_override_level=0)
+        with page.expect_response(lambda response: response.url.endswith("/users/456/permissions")):
+            page.locator("#qaPermConfirm").click()
+        self.assertTrue(any(path.endswith("/users/456/permissions") and data == {"level": 0}
+                            for _, path, data in self.calls if data))
+        page.wait_for_function("""() =>
+            document.querySelector('[data-qa-player="discord:456"] [data-label=Privileges]')?.textContent === 'Default'
+        """)
+        page.locator("[data-qa-permissions='discord:456']").click()
+        page.locator("[data-qa-perm-level='0.5']").click()
+        page.locator("#qaSavePermission").click()
+        with page.expect_response(lambda response: response.url.endswith("/users/456/permissions")):
+            page.locator("#qaPermConfirm").click()
+        self.assertTrue(any(path.endswith("/users/456/permissions") and data == {"reset": True}
+                            for _, path, data in self.calls if data))
+        self.assertEqual(self.errors, [])
+
     def test_queue_previews_images_pdfs_and_external_links(self):
         self.queue = {
             "pending_claims": [
