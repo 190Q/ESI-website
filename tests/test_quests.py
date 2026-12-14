@@ -215,6 +215,83 @@ class QuestServiceTests(unittest.TestCase):
         self.assertEqual(service.admin_query_logs({"view": "activity"})["total"], 0)
         self.assertEqual(service.admin_query_logs({"view": "changes", "target": "Third"})["total"], 2)
 
+    def test_log_names_details_and_historical_entries(self):
+        quest = service.admin_upsert_quest({"title": "Dragon hunt", "cadence": "weekly"}, "Manager")["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player-uuid", "Alice")), \
+             patch.object(service, "_send_quest_card"), \
+             patch.object(service, "_player_rank", return_value="recruit"), \
+             patch.object(service, "admin_adjust_ep", return_value={}), \
+             patch.object(service, "_award_quest_points", return_value={"points": 1, "badge": "None"}):
+            claim = service.submit_claim("123", quest["id"], "ep_le", proof_note="proof")["claim"]
+            service.admin_review_claim(claim["id"], "approve", "Manager")
+            ticket = service.admin_list_queue()["le_tickets"][0]
+            service.admin_mark_le_paid(ticket["id"], "Manager", "Collected")
+
+        updated = service.admin_upsert_quest(
+            {"title": "Dragon hunt", "description": "Updated", "cadence": "weekly"}, "Manager", quest["id"],
+        )
+        self.assertEqual(updated["quest"]["description"], "Updated")
+        doomed = service.admin_upsert_quest({"title": "Old quest", "cadence": "weekly"}, "Manager")["quest"]
+        service.admin_delete_quest(doomed["id"], "Manager")
+        access.set_permission("456", 1, "Manager")
+        access.set_ban("789", "board", False, "", "Manager", "Bob")
+        activity = service.admin_query_logs({"view": "activity"})["logs"]
+        rewarded = next(entry for entry in activity if entry["action"] == "claim_rewarded")
+        self.assertEqual((rewarded["details"]["username"], rewarded["details"]["le"]), ("Alice", 4))
+        self.assertEqual(
+            next(entry for entry in service.admin_query_logs({"view": "changes"})["logs"]
+                 if entry["action"] == "quest_deleted")["details"]["title"],
+            "Old quest",
+        )
+        with service.db_conn(write=True) as conn:
+            conn.execute("UPDATE quest_logs SET details = '{}' WHERE action IN ('claim_approved', 'claim_rewarded', 'quest_deleted')")
+            conn.executemany(
+                "INSERT INTO quest_logs (timestamp, actor, action, target_id, details) VALUES (?, ?, ?, ?, '{}')",
+                [("2026-12-14", "Manager", "claim_approved", claim["id"])] * 27,
+            )
+
+        with patch.object(service, "_load_json_file", return_value={"456": {"username": "LinkedUser"}}):
+            first = service.admin_query_logs({"view": "activity", "target": "Alice"})
+            second = service.admin_query_logs({"view": "activity", "target": "Alice", "page": 2})
+            self.assertGreater(first["total"], 25)
+            self.assertEqual(len(first["logs"]), 25)
+            self.assertEqual(second["page"], 2)
+            entries = first["logs"] + second["logs"]
+            self.assertTrue(all(entry["target_name"] == "Alice" for entry in entries))
+            self.assertTrue(all(entry["display_details"] for entry in entries))
+            rewarded = next(entry for entry in entries if entry["action"] == "claim_rewarded")
+            self.assertEqual(rewarded["display_details"]["quest"], "Dragon hunt")
+            self.assertEqual(rewarded["display_details"]["le"], 4)
+            paid = next(entry for entry in entries if entry["action"] == "le_paid")
+            self.assertEqual(paid["display_details"]["note"], "Collected")
+            self.assertEqual(service.admin_query_logs({"view": "activity", "target": "Dragon hunt"})["total"], first["total"])
+
+            changes = service.admin_query_logs({"view": "changes"})["logs"]
+            deleted = next(entry for entry in changes if entry["action"] == "quest_deleted")
+            self.assertEqual(deleted["target_name"], "Old quest")
+            self.assertTrue(deleted["display_details"])
+            edited = next(entry for entry in changes if entry["action"] == "quest_updated")
+            self.assertEqual(edited["display_details"]["changes"]["description"], {"before": "", "after": "Updated"})
+            self.assertEqual(service.admin_query_logs({"view": "changes", "target": "Old quest"})["total"], 2)
+            linked = service.admin_query_logs({"view": "changes", "target": "LinkedUser"})
+            self.assertEqual(linked["logs"][0]["target_name"], "LinkedUser")
+            unbanned = service.admin_query_logs({"view": "changes", "target": "Bob"})["logs"][0]
+            self.assertEqual((unbanned["target_name"], unbanned["display_details"]["access"]), ("Bob", "Restored"))
+
+    def test_user_log_uses_verified_discord_name(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        access.set_permission("2", 2, "Owner")
+        response = Mock(ok=True, json=lambda: {"nick": "Player Nick", "user": {"username": "Player"}, "roles": []})
+        with routes.app.test_request_context("/", method="POST", json={"level": 1}), \
+             patch.object(routes, "_require_login", return_value=({"id": "2", "username": "Manager", "roles": []}, None)), \
+             patch.object(routes.requests, "get", return_value=response):
+            self.assertTrue(routes.admin_quests_set_permissions.__wrapped__("3").get_json()["ok"])
+        log = service.admin_query_logs({"view": "changes", "target": "Player Nick"})["logs"][0]
+        self.assertEqual(log["target_name"], "Player Nick")
+        self.assertEqual(log["display_details"]["level"], 1)
+
     def test_reorder_route_requires_quest_manager(self):
         with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
             routes = importlib.import_module("routes")

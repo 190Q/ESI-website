@@ -106,7 +106,7 @@ def resolve_approval(approval_id, approved, actor):
     return {"ok": True, "discord_id": row["discord_id"]}
 
 
-def set_permission(discord_id, level, actor):
+def set_permission(discord_id, level, actor, username=None):
     with db_conn(write=True) as conn:
         conn.execute(
             "INSERT INTO quest_access (discord_id, override_level) VALUES (?, ?) "
@@ -123,11 +123,11 @@ def set_permission(discord_id, level, actor):
                 (discord_id,),
             )
         _log(conn, actor, "quest_permission_set" if level is not None else "quest_permission_reset",
-             discord_id, {"level": level})
+             discord_id, {"username": username, "level": level if level is not None else "Default"})
     return {"ok": True}
 
 
-def set_ban(discord_id, scope, banned, reason, actor):
+def set_ban(discord_id, scope, banned, reason, actor, username=None):
     field = "board_banned" if scope == "board" else "admin_banned"
     with db_conn(write=True) as conn:
         conn.execute(
@@ -141,7 +141,7 @@ def set_ban(discord_id, scope, banned, reason, actor):
                 "WHERE discord_id = ? AND status = 'pending'", (_now(), discord_id),
             )
         _log(conn, actor, "quest_" + scope + ("_banned" if banned else "_unbanned"),
-             discord_id, {"reason": reason})
+             discord_id, {"username": username, "reason": reason, "access": "Removed" if banned else "Restored"})
     return {"ok": True}
 
 
@@ -198,7 +198,7 @@ def update_settings(changes, actor):
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, json.dumps(value)),
             )
-        _log(conn, actor, "quest_settings_updated", None, changes)
+        _log(conn, actor, "quest_settings_updated", None, changes or {"message": "No settings changed"})
     return settings
 
 

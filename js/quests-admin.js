@@ -867,6 +867,22 @@
     function label(value) {
       return String(value || '').replace(/_/g, ' ').replace(/\b\w/g, function (letter) { return letter.toUpperCase(); });
     }
+    function detailValue(value, key) {
+      if (value == null || value === '') return 'Not set';
+      if (key === 'reward_choice') return value === 'all_ep' ? 'All EP' : value === 'ep_le' ? 'EP + LE' : String(value);
+      if ((key === 'level' || key === 'requested_level' || key === 'previous_level') && typeof value === 'number') {
+        return permissionName(value);
+      }
+      if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+      if (Array.isArray(value)) return value.length ? value.map(function (item) { return detailValue(item); }).join(', ') : 'None';
+      if (typeof value === 'object') {
+        if ('before' in value && 'after' in value) return detailValue(value.before) + ' → ' + detailValue(value.after);
+        return Object.keys(value).map(function (field) {
+          return label(field) + ': ' + detailValue(value[field], field);
+        }).join(', ') || 'None';
+      }
+      return String(value);
+    }
     content.innerHTML = '<div class="sa-filter-bar qa-log-filters">' +
       '<select class="sa-filter-input" id="qaLogView" aria-label="Log category">' +
         options([{ value: 'activity', label: 'Activity' }, { value: 'changes', label: 'Changes' }], logFilters.view) + '</select>' +
@@ -879,16 +895,15 @@
       '<button type="button" class="shop-modal-btn shop-modal-btn--confirm" id="qaLogSearch">Search</button></div>' +
       '<div class="sa-table qa-log-table"><div class="sa-row sa-header"><span>Time</span><span>Actor</span><span>Action</span><span>Target</span><span>Details</span></div>' +
       (logs.length ? logs.map(function (entry) {
-        var details = entry.details || {};
+        var details = entry.display_details || entry.details || {};
         var summary = Object.keys(details).map(function (key) {
-          var value = details[key];
-          return label(key) + ': ' + (Array.isArray(value) ? value.join(', ') : String(value));
+          return (key === 'message' ? '' : label(key) + ': ') + detailValue(details[key], key);
         }).join(' | ');
         return '<div class="sa-row"><span data-label="Time">' + esc(formatDate(entry.timestamp)) +
           '</span><span data-label="Actor">' + esc(entry.actor) +
           '</span><span data-label="Action"><span class="sa-log-type sa-log-type--change">' + esc(label(entry.action)) +
-          '</span></span><span data-label="Target">' + esc(entry.target_id || '\u2014') +
-          '</span><span data-label="Details">' + esc(summary || '\u2014') + '</span></div>';
+          '</span></span><span data-label="Target">' + esc(entry.target_name || 'Unknown target') +
+          '</span><span data-label="Details">' + esc(summary || 'No additional details were recorded.') + '</span></div>';
       }).join('') : '<div class="shop-empty">No records found.</div>') + '</div>' +
       '<div class="sa-pagination"><button class="shop-modal-btn shop-modal-btn--cancel sa-page-btn" data-qa-log-page="-1"' +
       (logPage <= 1 ? ' disabled' : '') + '>Prev</button><span class="sa-page-info">Page ' + logPage + ' of ' + logPages +

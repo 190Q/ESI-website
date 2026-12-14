@@ -40,6 +40,7 @@ class QuestBrowserTests(unittest.TestCase):
         self.admin_state = None
         self.admin_users = None
         self.approvals = []
+        self.log_entries = []
         self.quest = {
             "id": "first", "title": "First quest", "description": "Complete a task",
             "cadence": "weekly", "status": "draft", "verification": "proof",
@@ -123,7 +124,7 @@ class QuestBrowserTests(unittest.TestCase):
                                         {"uuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "username": "",
                                          "quest_points": 2}]}
             elif path == "/api/admin/quests/logs":
-                response = {"logs": []}
+                response = {"logs": self.log_entries}
             elif path == "/api/quests/me":
                 response = {"linked": True, "cycle_ends_at": self.cycle_ends,
                             "quests": [dict(quest, status="active", is_open=True)
@@ -135,6 +136,30 @@ class QuestBrowserTests(unittest.TestCase):
             route.fulfill(content_type="application/json", body=json.dumps(response))
             return
         route.abort()
+
+    def test_logs_show_readable_targets_and_details(self):
+        self.log_entries = [
+            {"timestamp": "2026-12-14T12:00:00Z", "actor": "Manager", "action": "claim_rewarded",
+             "target_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "target_name": "Alice <Player>",
+             "display_details": {"quest": "Dragon hunt", "base_ep": 40, "quest_points": 1}},
+            {"timestamp": "2026-12-14T12:00:00Z", "actor": "Manager", "action": "quest_updated",
+             "target_id": "quest-id", "target_name": "Dragon hunt",
+             "display_details": {"changes": {"description": {"before": "Old", "after": "New"}}}},
+            {"timestamp": "2026-12-14T12:00:00Z", "actor": "Manager", "action": "quest_settings_updated",
+             "target_name": "Quest board", "display_details": {"board": {"show_claims": False}}},
+        ]
+        page = self.page
+        page.locator("[data-qa-tab=logs]").click()
+        page.locator("#qaLogSearch").click()
+        rows = page.locator(".qa-log-table .sa-row:not(.sa-header)")
+        rows.first.locator("[data-label=Target]").wait_for()
+        self.assertEqual(rows.nth(0).locator("[data-label=Target]").inner_text(), "Alice <Player>")
+        self.assertIn("Quest: Dragon hunt", rows.nth(0).locator("[data-label=Details]").inner_text())
+        self.assertIn("Description: Old → New", rows.nth(1).locator("[data-label=Details]").inner_text())
+        self.assertIn("Show Claims: No", rows.nth(2).locator("[data-label=Details]").inner_text())
+        self.assertNotIn("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", rows.first.inner_text())
+        self.assertNotIn("[object Object]", page.locator(".qa-log-table").inner_text())
+        self.assertEqual(self.errors, [])
 
     def test_editor_queue_players_and_override(self):
         page = self.page

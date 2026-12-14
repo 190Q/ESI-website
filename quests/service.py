@@ -8,7 +8,9 @@ import re
 import sqlite3
 import uuid as _uuid_mod
 from contextlib import closing
-from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+from datetime import datetime as _dt
+from datetime import timedelta as _td
+from datetime import timezone as _tz
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,12 +18,19 @@ from config import (
     _API_TRACKING_DIR,
     _DONATION_LE_TO_EP_RATE,
     _ESI_BOT_DIR,
+    _USERNAME_MATCHES_JSON,
     QUEST_BADGE_TIERS,
+    _load_json_file,
+    _mc_username,
 )
 from quests.db import db_conn, ensure_schema, row_to_dict
-from shop.ep_balance import resolve_uuid_for_user
-from shop.admin import admin_adjust_ep, _load_current_guild_members, _load_player_identity_maps
+from shop.admin import (
+    _load_current_guild_members,
+    _load_player_identity_maps,
+    admin_adjust_ep,
+)
 from shop.auction import _dm_card_in_background
+from shop.ep_balance import resolve_uuid_for_user
 
 _ISO = lambda: _dt.now(_tz.utc).isoformat()
 _HR_RANKS = {"strategist", "chief", "owner"}
@@ -137,6 +146,26 @@ def _dump_tags(tags) -> str:
 
 
 def _log(conn: sqlite3.Connection, actor: str, action: str, target_id: str | None, details: dict | None = None):
+    details = dict(details or {})
+    if action.startswith(("claim_", "le_")):
+        if action.startswith("claim_"):
+            row = conn.execute("SELECT * FROM claims WHERE id = ?", (target_id,)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT c.* FROM le_tickets t JOIN claims c ON c.id = t.claim_id WHERE t.id = ?",
+                (target_id,),
+            ).fetchone()
+        if row:
+            details.setdefault("username", row["username"])
+            details.setdefault("quest_title", row["quest_title"])
+            if action in ("claim_submitted", "claim_approved", "claim_override"):
+                details.setdefault("reward_choice", row["reward_choice"])
+    elif action in ("quest_created", "quest_updated", "quest_status"):
+        row = conn.execute("SELECT title FROM quests WHERE id = ?", (target_id,)).fetchone()
+        if row:
+            details.setdefault("title", row["title"])
+    if not details:
+        details["message"] = "No additional details were recorded."
     conn.execute(
         "INSERT INTO quest_logs (timestamp, actor, action, target_id, details) VALUES (?, ?, ?, ?, ?)",
         (
@@ -144,7 +173,7 @@ def _log(conn: sqlite3.Connection, actor: str, action: str, target_id: str | Non
             actor or "system",
             action,
             target_id,
-            json.dumps(details or {}, ensure_ascii=False),
+            json.dumps(details, ensure_ascii=False),
         ),
     )
 
@@ -688,7 +717,7 @@ def _send_reward_notifications(claim: dict, rewards: dict) -> None:
     )
 
 
-def _mark_claim_rewarded(claim_id: str, actor: str) -> bool:
+def _mark_claim_rewarded(claim_id: str, actor: str, rewards: dict | None = None) -> bool:
     with db_conn(write=True) as conn:
         row = conn.execute("SELECT status FROM claims WHERE id = ?", (claim_id,)).fetchone()
         if not row:
@@ -705,7 +734,11 @@ def _mark_claim_rewarded(claim_id: str, actor: str) -> bool:
             """,
             (now, now, claim_id),
         )
-        _log(conn, actor, "claim_rewarded", claim_id, {})
+        details = {key: rewards[key] for key in ("base_ep", "converted_ep", "quest_points") if key in (rewards or {})}
+        if rewards and rewards.get("le_ticket"):
+            claim = conn.execute("SELECT le_amount FROM claims WHERE id = ?", (claim_id,)).fetchone()
+            details["le"] = claim["le_amount"]
+        _log(conn, actor, "claim_rewarded", claim_id, details)
     return True
 
 
@@ -907,7 +940,7 @@ def submit_claim(
     if status == "rewarding":
         try:
             rewards = _grant_rewards(claim, actor=mc_username or discord_id)
-            if _mark_claim_rewarded(claim_id, mc_username or discord_id):
+            if _mark_claim_rewarded(claim_id, mc_username or discord_id, rewards):
                 _send_reward_notifications(claim, rewards)
             claim["status"] = "rewarded"
             claim["rewarded_at"] = _ISO()
@@ -960,7 +993,10 @@ def admin_reorder_quests(ordered_ids: list, actor: str) -> dict:
         order = ordered_ids + [qid for qid in current if qid not in ordered_ids]
         if order != current:
             conn.executemany("UPDATE quests SET sort_order = ? WHERE id = ?", enumerate(order))
-            _log(conn, actor, "quests_reordered", None, {"order": order})
+            names = {row["id"]: row["title"] for row in _list_quest_rows(conn, include_inactive=True)}
+            _log(conn, actor, "quests_reordered", None, {
+                "order": order, "quest_names": [names[qid] for qid in order],
+            })
     return {"ok": True, "order": order}
 
 
@@ -1064,7 +1100,25 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
                     qid,
                 ),
             )
-            _log(conn, actor, "quest_updated", qid, {"title": title, "status": status})
+            updated = conn.execute("SELECT * FROM quests WHERE id = ?", (qid,)).fetchone()
+            fields = (
+                "title", "description", "cadence", "tags", "verification", "metric_key", "metric_target",
+                "starts_at", "ends_at", "once_only", "base_ep", "le_amount", "quest_points", "allow_ep_alternative",
+            )
+            def audit_value(key, value):
+                if key == "tags":
+                    return _loads_tags(value)
+                if key in ("once_only", "allow_ep_alternative"):
+                    return bool(value)
+                return value
+
+            changes = {
+                key: {"before": audit_value(key, existing[key]), "after": audit_value(key, updated[key])}
+                for key in fields if existing[key] != updated[key]
+            }
+            _log(conn, actor, "quest_updated", qid, {
+                "title": title, "changes": changes or "No quest fields changed",
+            })
         else:
             qid = _slugify(title)
             n = 1
@@ -1119,14 +1173,14 @@ def admin_set_quest_active(quest_id: str, status: str, actor: str) -> dict:
     if status not in _STATUSES:
         raise QuestError("Invalid status")
     with db_conn(write=True) as conn:
-        row = conn.execute("SELECT id FROM quests WHERE id = ?", (quest_id,)).fetchone()
+        row = conn.execute("SELECT id, status FROM quests WHERE id = ?", (quest_id,)).fetchone()
         if not row:
             raise QuestError("Quest not found", 404)
         conn.execute(
             "UPDATE quests SET status = ?, updated_by = ?, updated_at = ? WHERE id = ?",
             (status, actor, _ISO(), quest_id),
         )
-        _log(conn, actor, "quest_status", quest_id, {"status": status})
+        _log(conn, actor, "quest_status", quest_id, {"previous_status": row["status"], "status": status})
     return {"ok": True, "id": quest_id, "status": status}
 
 
@@ -1138,10 +1192,11 @@ def admin_delete_quest(quest_id: str, actor: str) -> dict:
         ).fetchone()[0]
         if open_claims:
             raise QuestError("Cannot delete quest with open claims; archive it instead", 409)
-        cur = conn.execute("DELETE FROM quests WHERE id = ?", (quest_id,))
-        if cur.rowcount == 0:
+        quest = conn.execute("SELECT title, status FROM quests WHERE id = ?", (quest_id,)).fetchone()
+        if not quest:
             raise QuestError("Quest not found", 404)
-        _log(conn, actor, "quest_deleted", quest_id, {})
+        conn.execute("DELETE FROM quests WHERE id = ?", (quest_id,))
+        _log(conn, actor, "quest_deleted", quest_id, {"title": quest["title"], "status": quest["status"]})
     return {"ok": True}
 
 
@@ -1208,7 +1263,7 @@ def admin_review_claim(claim_id: str, action: str, actor: str, reason: str | Non
 
     try:
         rewards = _grant_rewards(claim, actor=actor)
-        if _mark_claim_rewarded(claim_id, actor):
+        if _mark_claim_rewarded(claim_id, actor, rewards):
             _send_reward_notifications(claim, rewards)
         claim["status"] = "rewarded"
         claim["rewarded_at"] = _ISO()
@@ -1236,7 +1291,9 @@ def admin_mark_le_paid(ticket_id: str, actor: str, note: str | None = None) -> d
             """,
             (actor, now, (note or "").strip()[:200] or None, now, ticket_id),
         )
-        _log(conn, actor, "le_paid", ticket_id, {"le": ticket.get("le_amount")})
+        _log(conn, actor, "le_paid", ticket_id, {
+            "le": ticket.get("le_amount"), "note": (note or "").strip()[:200] or None,
+        })
     _send_quest_card(
         ticket["discord_id"],
         "quest_le_paid",
@@ -1360,6 +1417,95 @@ def admin_list_logs(limit: int = 100) -> list[dict]:
     return out
 
 
+_LOG_JOINS = """
+    FROM quest_logs l
+    LEFT JOIN le_tickets t ON l.action LIKE 'le_%' AND t.id = l.target_id
+    LEFT JOIN claims c ON c.id = CASE
+        WHEN l.action LIKE 'claim_%' THEN l.target_id
+        WHEN l.action LIKE 'le_%' THEN t.claim_id END
+    LEFT JOIN quests q ON q.id = CASE
+        WHEN l.action IN ('quest_created', 'quest_updated', 'quest_status', 'quest_deleted') THEN l.target_id
+        ELSE c.quest_id END
+    LEFT JOIN quest_approvals a ON a.id = (
+        SELECT id FROM quest_approvals
+        WHERE discord_id = l.target_id AND username != '' ORDER BY rowid DESC LIMIT 1
+    ) AND (l.action LIKE 'quest_permission_%' OR l.action LIKE 'quest_board_%' OR l.action LIKE 'quest_admin_%')
+    LEFT JOIN claims u ON u.id = (
+        SELECT id FROM claims WHERE discord_id = l.target_id AND username != '' ORDER BY rowid DESC LIMIT 1
+    ) AND (l.action LIKE 'quest_permission_%' OR l.action LIKE 'quest_board_%' OR l.action LIKE 'quest_admin_%')
+"""
+
+
+def _quest_log_title(conn, quest_id, before_id):
+    rows = conn.execute(
+        "SELECT details FROM quest_logs WHERE target_id = ? AND id <= ? "
+        "AND action IN ('quest_created', 'quest_updated', 'quest_status', 'quest_deleted') ORDER BY id DESC",
+        (quest_id, before_id),
+    ).fetchall()
+    for row in rows:
+        try:
+            details = json.loads(row["details"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(details, dict) and details.get("title"):
+            return details["title"]
+    row = conn.execute("SELECT title FROM quests WHERE id = ?", (quest_id,)).fetchone()
+    return row["title"] if row else None
+
+
+def _display_log(conn, row, usernames):
+    entry = row_to_dict(row)
+    try:
+        details = json.loads(entry.get("details") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        details = {}
+    if not isinstance(details, dict):
+        details = {}
+    entry["details"] = details
+    action = entry["action"]
+    display = {key: value for key, value in details.items()
+               if key not in ("quest_id", "claim_id", "discord_id", "username", "quest_title", "title", "quest_names")
+               and value is not None and value != ""}
+    if action.startswith(("claim_", "le_")):
+        entry["target_name"] = (details.get("username") or entry["_claim_username"] or entry["_ticket_username"]
+                                or usernames.get(entry["_claim_discord_id"] or entry["_ticket_discord_id"])
+                                or "Unknown player")
+        title = details.get("quest_title") or entry["_claim_title"] or entry["_quest_title"]
+        if title:
+            display = {"quest": title, **display}
+        if action == "claim_rewarded" and entry["_reward_choice"]:
+            display.setdefault("base_ep", entry["_base_ep"])
+            display.setdefault("quest_points", entry["_quest_points"])
+            if entry["_reward_choice"] == "all_ep":
+                display.setdefault("converted_ep", entry["_converted_ep"])
+            else:
+                display.setdefault("le", entry["_le_amount"])
+        if action == "le_paid" and entry["_ticket_note"]:
+            display.setdefault("note", entry["_ticket_note"])
+    elif action in ("quest_created", "quest_updated", "quest_status", "quest_deleted"):
+        entry["target_name"] = details.get("title") or _quest_log_title(conn, entry["target_id"], entry["id"]) or "Unknown quest"
+        if not display and action == "quest_deleted":
+            display["quest"] = entry["target_name"]
+    elif action.startswith(("quest_permission_", "quest_board_", "quest_admin_")):
+        entry["target_name"] = (details.get("username") or entry["_approval_username"] or entry["_user_username"]
+                                or usernames.get(entry["target_id"]) or "Unknown user")
+        if action == "quest_permission_reset" and not display.get("level"):
+            display["level"] = "Default"
+        if action.endswith("_unbanned") and not display:
+            display["access"] = "Restored"
+    else:
+        entry["target_name"] = "Quest board"
+    if action == "quests_reordered" and isinstance(display.get("order"), list):
+        display["order"] = details.get("quest_names") or [
+            _quest_log_title(conn, quest_id, entry["id"]) or "Unknown quest" for quest_id in display["order"]
+        ]
+    entry["display_details"] = display or {"message": "No additional details were recorded."}
+    for key in list(entry):
+        if key.startswith("_"):
+            del entry[key]
+    return entry
+
+
 def admin_query_logs(filters: dict) -> dict:
     try:
         page = max(1, int(filters.get("page") or 1))
@@ -1370,44 +1516,61 @@ def admin_query_logs(filters: dict) -> dict:
     values = []
     view = filters.get("view", "activity")
     if view == "activity":
-        clauses.append("(action LIKE 'claim_%' OR action LIKE 'le_%')")
+        clauses.append("(l.action LIKE 'claim_%' OR l.action LIKE 'le_%')")
     elif view == "changes":
-        clauses.append("(action LIKE 'quest_%' OR action = 'quests_reordered')")
-    for key, column in (("actor", "actor"), ("target", "target_id")):
+        clauses.append("(l.action LIKE 'quest_%' OR l.action = 'quests_reordered')")
+    for key, column in (("actor", "l.actor"), ("target", "l.target_id")):
         value = str(filters.get(key) or "").strip()[:100]
         if value:
             if key == "target":
-                clauses.append("(target_id LIKE ? OR details LIKE ?)")
-                values.extend([f"%{value}%", f"%{value}%"])
+                clauses.append(
+                    "(l.target_id LIKE ? OR l.details LIKE ? OR c.username LIKE ? OR c.quest_title LIKE ? "
+                    "OR t.username LIKE ? OR q.title LIKE ? OR a.username LIKE ? OR u.username LIKE ? "
+                    "OR quest_username(c.discord_id) LIKE ? OR quest_username(t.discord_id) LIKE ? "
+                    "OR ((l.action LIKE 'quest_permission_%' OR l.action LIKE 'quest_board_%' OR l.action LIKE 'quest_admin_%') "
+                    "AND quest_username(l.target_id) LIKE ?) "
+                    "OR (l.action IN ('quest_created', 'quest_updated', 'quest_status', 'quest_deleted') "
+                    "AND EXISTS (SELECT 1 FROM quest_logs history WHERE history.target_id = l.target_id "
+                    "AND history.id <= l.id AND history.action IN ('quest_created', 'quest_updated', 'quest_status', 'quest_deleted') "
+                    "AND history.details LIKE ?)))"
+                )
+                values.extend([f"%{value}%"] * 12)
             else:
                 clauses.append(f"{column} LIKE ?")
                 values.append(f"%{value}%")
     action = str(filters.get("action") or "").strip()
     if action:
-        clauses.append("action = ?")
+        clauses.append("l.action = ?")
         values.append(action)
     for key, operator in (("date_from", ">="), ("date_to", "<=")):
         value = str(filters.get(key) or "")
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-            clauses.append(f"substr(timestamp, 1, 10) {operator} ?")
+            clauses.append(f"substr(l.timestamp, 1, 10) {operator} ?")
             values.append(value)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    matches = _load_json_file(_USERNAME_MATCHES_JSON)
+    usernames = {}
+    if isinstance(matches, dict):
+        for did in matches:
+            username = _mc_username(did, matches)
+            if isinstance(username, str) and username:
+                usernames[str(did)] = username
     with db_conn() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM quest_logs" + where, values).fetchone()[0]
+        conn.create_function("quest_username", 1, lambda discord_id: usernames.get(discord_id))
+        total = conn.execute("SELECT COUNT(*) " + _LOG_JOINS + where, values).fetchone()[0]
         pages = max(1, (total + per_page - 1) // per_page)
         page = min(page, pages)
         rows = conn.execute(
-            "SELECT * FROM quest_logs" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            """SELECT l.*, c.username AS _claim_username, c.quest_title AS _claim_title,
+                c.reward_choice AS _reward_choice, c.base_ep AS _base_ep, c.converted_ep AS _converted_ep,
+                c.le_amount AS _le_amount, c.quest_points AS _quest_points, c.discord_id AS _claim_discord_id,
+                t.username AS _ticket_username, t.discord_id AS _ticket_discord_id,
+                t.note AS _ticket_note, q.title AS _quest_title,
+                a.username AS _approval_username, u.username AS _user_username """ +
+            _LOG_JOINS + where + " ORDER BY l.id DESC LIMIT ? OFFSET ?",
             values + [per_page, (page - 1) * per_page],
         ).fetchall()
-    logs = []
-    for row in rows:
-        entry = row_to_dict(row)
-        try:
-            entry["details"] = json.loads(entry.get("details") or "{}")
-        except (TypeError, json.JSONDecodeError):
-            entry["details"] = {}
-        logs.append(entry)
+        logs = [_display_log(conn, row, usernames) for row in rows]
     return {"logs": logs, "page": page, "total_pages": pages, "total": total}
 
 

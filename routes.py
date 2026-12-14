@@ -3080,7 +3080,7 @@ def admin_quests_players():
     return jsonify({"players": _admin_quest_players()})
 
 
-def _quest_target_role_level(discord_id):
+def _quest_target_role_level(discord_id, identity=None):
     if _is_owner_user({"id": discord_id}):
         return 3
     try:
@@ -3090,8 +3090,11 @@ def _quest_target_role_level(discord_id):
         )
         if response.ok:
             member = response.json()
-            identity = dict(member.get("user") or {}, id=discord_id, nick=member.get("nick"))
-            return 3 if _is_owner_user(identity) else _quest_role_level(member.get("roles") or [])
+            member_identity = dict(member.get("user") or {}, id=discord_id, nick=member.get("nick"))
+            if identity is not None:
+                identity["username"] = (member.get("nick") or member_identity.get("global_name")
+                                        or member_identity.get("username"))
+            return 3 if _is_owner_user(member_identity) else _quest_role_level(member.get("roles") or [])
     except (requests.RequestException, ValueError):
         pass
     return None
@@ -3176,10 +3179,12 @@ def _quest_user_management_target(discord_id):
         return None, None, (jsonify({"error": "Parliament rank required"}), 403)
     if str(user.get("id") or "") == discord_id or _is_owner_user({"id": discord_id}):
         return None, None, (jsonify({"error": "Cannot change your own or the owner's access"}), 403)
-    role_level = _quest_target_role_level(discord_id)
+    identity = {}
+    role_level = _quest_target_role_level(discord_id, identity)
     if role_level is None:
         return None, None, (jsonify({"error": "Unable to verify the user's Discord roles"}), 503)
     target = _quest_target_snapshot(discord_id, role_level)
+    target.update(identity)
     if max(role_level, target["rank_level"]) >= actor_level:
         return None, None, (jsonify({"error": "Cannot manage a user at your rank or above"}), 403)
     return user, target, None
@@ -3201,14 +3206,14 @@ def admin_quests_set_permissions(discord_id):
         actor_level, _ = _quest_user_level(user)
         if level < 0 or level > 2 or level >= actor_level:
             return jsonify({"error": "You can only assign a level below your own"}), 403
-    _quest_access.set_permission(discord_id, level, _quest_actor(user))
+    _quest_access.set_permission(discord_id, level, _quest_actor(user), target.get("username"))
     return jsonify({"ok": True, **_quest_target_snapshot(discord_id, target["default_rank_level"])})
 
 
 @app.route("/api/admin/quests/users/<discord_id>/ban", methods=["POST"])
 @rate_limit(10)
 def admin_quests_set_ban(discord_id):
-    user, _, err = _quest_user_management_target(discord_id)
+    user, target, err = _quest_user_management_target(discord_id)
     if err:
         return err
     body = request.get_json(silent=True) or {}
@@ -3219,7 +3224,7 @@ def admin_quests_set_ban(discord_id):
         return jsonify({"error": "A valid ban scope and status are required"}), 400
     if banned and not reason:
         return jsonify({"error": "Reason is required"}), 400
-    _quest_access.set_ban(discord_id, scope, banned, reason, _quest_actor(user))
+    _quest_access.set_ban(discord_id, scope, banned, reason, _quest_actor(user), target.get("username"))
     label = "quest board" if scope == "board" else "manage quests"
     message = f"Your {label} access has been {'removed' if banned else 'restored'} by {_quest_actor(user)}."
     if reason:

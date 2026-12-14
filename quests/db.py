@@ -150,7 +150,9 @@ def ensure_schema() -> None:
                 CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(status);
                 CREATE INDEX IF NOT EXISTS idx_le_status ON le_tickets(status);
                 CREATE INDEX IF NOT EXISTS idx_qlog_ts ON quest_logs(timestamp);
+                CREATE INDEX IF NOT EXISTS idx_qlog_target ON quest_logs(target_id, id);
                 CREATE INDEX IF NOT EXISTS idx_quest_approvals_status ON quest_approvals(status, discord_id);
+                CREATE INDEX IF NOT EXISTS idx_quest_approvals_discord ON quest_approvals(discord_id);
                 """
             )
             columns = {
