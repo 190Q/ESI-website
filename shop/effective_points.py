@@ -7,11 +7,37 @@ _CACHE_MAX_CYCLES = 16
 _cache_lock = threading.Lock()
 _cycle_board_cache: dict[int, tuple[float, list[dict]]] = {}
 
+_HR_RANKS = {"strategist", "chief", "owner"}
+_NON_HR_RANKS = {"recruit", "recruiter", "captain"}
+
 _REQUIRED_ROUTES_FUNCS = (
     "_points_guild_ranks_and_members",
     "_points_graph_graid_ep_by_username",
     "_points_build_leaderboard",
 )
+
+
+def hr_rank_status(rank: str | None) -> bool | None:
+    rank = (rank or "").strip().lower()
+    if rank in _HR_RANKS:
+        return True
+    if rank in _NON_HR_RANKS:
+        return False
+    return None
+
+
+def is_dirty_reason(reason: str | None) -> bool:
+    reason = (reason or "").strip().lower()
+    return reason == "war" or reason.startswith(("war ", "guild raid", "quest"))
+
+
+def effective_is_dirty(reason: str | None, stored_dirty: bool, is_hr: bool | None) -> bool:
+    if is_hr is None:
+        return bool(stored_dirty)
+    reason_dirty = is_dirty_reason(reason)
+    if is_hr:
+        return reason_dirty
+    return False if reason_dirty else bool(stored_dirty)
 
 
 def _resolve_points_runtime_module():

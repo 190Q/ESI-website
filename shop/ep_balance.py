@@ -2,6 +2,7 @@ import os
 import re
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime as _dt, timezone as _tz, timedelta as _td
 from time import time as _time
 
@@ -12,7 +13,7 @@ from config import (
     _get_latest_api_db,
     _load_json_file,
 )
-from shop.effective_points import get_user_cycle_totals
+from shop.effective_points import effective_is_dirty, get_user_cycle_totals, hr_rank_status
 from events import apply_ep_balance_hooks
 
 _UUID_RE = re.compile(
@@ -22,54 +23,41 @@ _UUID_RE = re.compile(
 
 _CYCLE_ANCHOR = _dt(2026, 4, 21, 16, 0, 0, tzinfo=_tz.utc)
 _CYCLE_DURATION = _td(weeks=2)
-_POINTS_HR_RANKS = {"strategist", "chief", "owner"}
-_DIRTY_REASON_PREFIXES = ("war", "guild raid", "quest")
 _HR_UUID_CACHE_TTL = 120
-_hr_uuid_cache = {"ts": 0.0, "uuids": set()}
+_hr_uuid_cache = {"ts": 0.0, "statuses": {}}
 
 
-def _is_dirty_reason(reason: str | None) -> bool:
-    text = (reason or "").strip().lower()
-    return any(text.startswith(prefix) for prefix in _DIRTY_REASON_PREFIXES)
-
-
-def _get_hr_uuid_set() -> set:
+def _get_hr_status(uuid: str) -> bool | None:
+    uuid = (uuid or "").strip().lower()
+    if not uuid:
+        return None
     now = _time()
     cached_ts = float(_hr_uuid_cache.get("ts") or 0)
     if now - cached_ts < _HR_UUID_CACHE_TTL:
-        return set(_hr_uuid_cache.get("uuids") or set())
+        return (_hr_uuid_cache.get("statuses") or {}).get(uuid)
 
     latest_db = _get_latest_api_db()
-    if not latest_db:
-        _hr_uuid_cache["ts"] = now
-        _hr_uuid_cache["uuids"] = set()
-        return set()
+    statuses = {}
+    if latest_db:
+        try:
+            with closing(sqlite3.connect(latest_db, timeout=5)) as conn:
+                rows = conn.execute(
+                    "SELECT uuid, guild_rank "
+                    "FROM player_stats WHERE UPPER(guild_prefix) = 'ESI'"
+                ).fetchall()
+            for row_uuid, rank in rows:
+                if row_uuid:
+                    statuses[row_uuid.strip().lower()] = hr_rank_status(rank)
+        except sqlite3.Error:
+            pass
 
-    hr_uuids = set()
-    try:
-        conn = sqlite3.connect(latest_db, timeout=5)
-        rows = conn.execute(
-            "SELECT uuid, LOWER(guild_rank) "
-            "FROM player_stats WHERE UPPER(guild_prefix) = 'ESI'"
-        ).fetchall()
-        conn.close()
-        for row in rows:
-            row_uuid = (row[0] or "").strip()
-            row_rank = (row[1] or "").strip()
-            if row_uuid and row_rank in _POINTS_HR_RANKS:
-                hr_uuids.add(row_uuid)
-    except sqlite3.Error:
-        pass
-
+    _hr_uuid_cache["statuses"] = statuses
     _hr_uuid_cache["ts"] = now
-    _hr_uuid_cache["uuids"] = set(hr_uuids)
-    return hr_uuids
+    return statuses.get(uuid)
 
 
 def _is_hr_uuid(uuid: str) -> bool:
-    if not uuid:
-        return False
-    return uuid in _get_hr_uuid_set()
+    return _get_hr_status(uuid) is True
 
 
 def _split_from_history(
@@ -84,7 +72,7 @@ def _split_from_history(
     if not uuid or not _UUID_RE.match(uuid):
         return None
     player_table = "player_" + uuid.replace("-", "_")
-    is_hr = _is_hr_uuid(uuid)
+    is_hr = _get_hr_status(uuid)
     try:
         rows = conn.execute(
             f'SELECT COALESCE(points_gained, 0), COALESCE(reason, \'\'), '
@@ -104,12 +92,7 @@ def _split_from_history(
             if points <= 0:
                 continue
             seen_total += points
-            reason_dirty = _is_dirty_reason(reason)
-            if is_hr:
-                effective_dirty = reason_dirty
-            else:
-                effective_dirty = False if reason_dirty else (is_dirty == 1)
-            if effective_dirty:
+            if effective_is_dirty(reason, is_dirty == 1, is_hr):
                 dirty += points
         if seen_total <= 0:
             return None

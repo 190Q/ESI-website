@@ -55,7 +55,7 @@
 
   function _frontendMaskReasonIsDirty(reason) {
     var r = String(reason || '').trim().toLowerCase();
-    return r === 'war' || r.indexOf('guild raid') === 0 || r.indexOf('quest') === 0;
+    return r === 'war' || r.indexOf('war ') === 0 || r.indexOf('guild raid') === 0 || r.indexOf('quest') === 0;
   }
 
   var _frontendMaskState = {
@@ -115,15 +115,17 @@
   }
 
   function _frontendMaskCalcLeFromRows(rows, rank) {
-    var isHr = !!FRONTEND_MASK_HR_RANKS[String(rank || '').toLowerCase()];
+    var rankName = String(rank || '').trim().toLowerCase();
+    var isHr = !!FRONTEND_MASK_HR_RANKS[rankName];
+    var isNonHr = ['recruit', 'recruiter', 'captain'].indexOf(rankName) !== -1;
     var points = 0;
     rows.forEach(function (row) {
       points += Number((row && row.points_gained) || 0) || 0;
     });
-    if (!isHr) return points / 10;
+    if (isNonHr) return points / 10;
     var clean = 0;
     rows.forEach(function (row) {
-      if (!_frontendMaskReasonIsDirty(row && row.reason)) {
+      if (isHr ? !_frontendMaskReasonIsDirty(row && row.reason) : Number(row && row.is_dirty) !== 1) {
         clean += Number((row && row.points_gained) || 0) || 0;
       }
     });

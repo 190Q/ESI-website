@@ -93,6 +93,11 @@ from quests import access as _quest_access
 import ipaddress
 
 from events import apply_leaderboard_row_hooks
+from shop.effective_points import (
+    effective_is_dirty as _effective_points_is_dirty,
+    hr_rank_status as _points_hr_rank_status,
+    is_dirty_reason as _points_is_dirty_reason,
+)
 
 try:
     import analytics as _analytics
@@ -6133,7 +6138,6 @@ from datetime import datetime as _points_datetime, timezone as _points_timezone,
 # Anchor + duration mirror utils.esi_points in the bot repo
 _POINTS_CYCLE_ANCHOR = _points_datetime(2026, 4, 21, 16, 0, 0, tzinfo=_points_timezone.utc)
 _POINTS_CYCLE_DURATION = _points_timedelta(weeks=2)
-_POINTS_HR_RANKS = {"strategist", "chief", "owner"}
 _POINTS_LE_DIVISOR = 10
 
 _FRONTEND_MASK_METRIC_KEYS = [
@@ -6198,7 +6202,7 @@ def _points_guild_ranks_and_members():
             if not uname:
                 continue
             members.add(uname.lower())
-            ranks[uname.lower()] = (row[1] or "").lower()
+            ranks[uname.lower()] = (row[1] or "").strip().lower()
             if row[2]:
                 uuids[uname.lower()] = row[2]
         conn.close()
@@ -6207,10 +6211,6 @@ def _points_guild_ranks_and_members():
         return {}, set(), {}
 
 
-def _points_is_dirty_reason(reason):
-    """Mirror utils.esi_points.is_dirty_reason: True if the EP reason is dirty for HR."""
-    r = (reason or "").strip().lower()
-    return r == "war" or r.startswith("guild raid") or r.startswith("quest")
 def _points_metric_from_reason(reason):
     r = (reason or "").strip().lower()
     if not r:
@@ -6254,12 +6254,9 @@ def _points_metric_points_from_history(rows):
 
 def _points_effective_is_dirty(row, is_hr):
     """Return the effective dirty flag for one history row based on player rank."""
-    reason_dirty = _points_is_dirty_reason((row or {}).get("reason"))
-    if is_hr:
-        return 1 if reason_dirty else 0
-    if reason_dirty:
-        return 0
-    return 1 if int(_safe_number((row or {}).get("is_dirty", 0))) == 1 else 0
+    row = row or {}
+    stored_dirty = int(_safe_number(row.get("is_dirty", 0))) == 1
+    return int(_effective_points_is_dirty(row.get("reason"), stored_dirty, is_hr))
 def _points_expand_grouped_reason_rows(history_rows):
     """Split grouped reason rows into per-event chunks."""
     chunk_by_reason = {
@@ -6666,7 +6663,13 @@ def _points_fetch_player_history(uuid):
 def _points_calc_le(username, total_points, history, guild_ranks):
     """Mirror utils.esi_points LE logic: HR players exclude guild raids and wars from LE."""
     rank = guild_ranks.get((username or "").lower(), "")
-    if rank in _POINTS_HR_RANKS:
+    is_hr = _points_hr_rank_status(rank)
+    if is_hr is None:
+        return sum(
+            int(r.get("points_gained") or 0) for r in (history or [])
+            if int(_safe_number(r.get("is_dirty", 0))) != 1
+        ) / _POINTS_LE_DIVISOR
+    if is_hr:
         le_points = sum(
             r["points_gained"] for r in (history or [])
             if not _points_is_dirty_reason(r.get("reason"))
@@ -6723,25 +6726,26 @@ def _points_rows_for_cycles(cycle_ids, guild_ranks, guild_members, guild_uuids=N
         )
         removed_ep_total = sum(int(_safe_number(v)) for v in (removed_by_cycle or {}).values())
         rank = guild_ranks.get(ulow, "")
-        is_hr = rank in _POINTS_HR_RANKS
+        is_hr = _points_hr_rank_status(rank)
+        graid_dirty = is_hr is not False
         fallback_ep, _ = _points_apply_graph_graid_fallback(
             current_name,
             cycle_ids,
             trimmed_history,
             cycle_graid_ep_by_user,
-            mark_dirty=is_hr,
+            mark_dirty=graid_dirty,
         )
         clean_total = int(clean or 0)
         dirty_total = int(dirty or 0)
         if removed_ep_total > 0:
             total = max(0, total - removed_ep_total)
-            if is_hr:
+            if graid_dirty:
                 dirty_total = max(0, dirty_total - removed_ep_total)
             else:
                 clean_total = max(0, clean_total - removed_ep_total)
         if fallback_ep > 0:
             total += fallback_ep
-            if is_hr:
+            if graid_dirty:
                 dirty_total += fallback_ep
             else:
                 clean_total += fallback_ep
@@ -6774,7 +6778,8 @@ def _points_rows_for_cycles(cycle_ids, guild_ranks, guild_members, guild_uuids=N
 
         username = ulow
         rank = guild_ranks.get(ulow, "")
-        is_hr = rank in _POINTS_HR_RANKS
+        is_hr = _points_hr_rank_status(rank)
+        graid_dirty = is_hr is not False
         uuid = guild_uuids.get(ulow)
         if uuid and uuid not in history_cache:
             history_cache[uuid] = _points_fetch_player_history(uuid)
@@ -6793,7 +6798,7 @@ def _points_rows_for_cycles(cycle_ids, guild_ranks, guild_members, guild_uuids=N
             cycle_ids,
             trimmed_history,
             cycle_graid_ep_by_user,
-            mark_dirty=is_hr,
+            mark_dirty=graid_dirty,
         )
         if fallback_ep <= 0:
             continue
@@ -6802,8 +6807,8 @@ def _points_rows_for_cycles(cycle_ids, guild_ranks, guild_members, guild_uuids=N
             "uuid": uuid,
             "username": username,
             "points": int(fallback_ep),
-            "clean_ep": int(fallback_ep) if not is_hr else 0,
-            "dirty_ep": int(fallback_ep) if is_hr else 0,
+            "clean_ep": int(fallback_ep) if not graid_dirty else 0,
+            "dirty_ep": int(fallback_ep) if graid_dirty else 0,
             "fallback_ep": int(fallback_ep),
         })
 
@@ -6823,7 +6828,7 @@ def _points_build_leaderboard(cycle_ids, guild_ranks, guild_members, history_cac
     enriched = []
     for r in rows:
         rank = guild_ranks.get((r["username"] or "").lower(), "")
-        is_hr = rank in _POINTS_HR_RANKS
+        is_hr = _points_hr_rank_status(rank)
         uuid = r.get("uuid")
         base_history = []
         if uuid:
@@ -6843,7 +6848,7 @@ def _points_build_leaderboard(cycle_ids, guild_ranks, guild_members, history_cac
             cycle_ids,
             trimmed_history,
             cycle_graid_ep_by_user or {},
-            mark_dirty=is_hr,
+            mark_dirty=is_hr is not False,
         )
         effective_history = _points_normalize_history_for_rank(trimmed_history + synthetic_rows, is_hr)
         effective_points = sum(int(h.get("points_gained") or 0) for h in effective_history)
@@ -7044,7 +7049,7 @@ def player_points(username: str):
     def _section(cycle_ids, meta, board_key):
         pts = sum(cycle_rows.get(cid, {}).get("points", 0) for cid in cycle_ids)
         rank = guild_ranks.get((resolved_name or "").lower(), "")
-        is_hr = rank in _POINTS_HR_RANKS
+        is_hr = _points_hr_rank_status(rank)
         cycle_history = [h for h in history if h["cycle_id"] in cycle_ids]
         trimmed_history, removed_by_cycle = _points_trim_excess_graid_history(
             resolved_name,
@@ -7060,7 +7065,7 @@ def player_points(username: str):
             cycle_ids,
             trimmed_history,
             cycle_graid_ep_by_user,
-            mark_dirty=is_hr,
+            mark_dirty=is_hr is not False,
         )
         effective_history = _points_normalize_history_for_rank(trimmed_history + synthetic_rows, is_hr)
         pts = sum(int(h.get("points_gained") or 0) for h in effective_history)

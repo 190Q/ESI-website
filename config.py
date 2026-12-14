@@ -982,11 +982,15 @@ def _get_secret_key():
 
 
 def _get_latest_api_db():
-    """Find the newest .db file in the api_tracking folder, or None."""
+    """Find the newest usable player snapshot in the api_tracking folder."""
+    import sqlite3
+    from contextlib import closing
     from datetime import datetime as _dt
+    from pathlib import Path
+
     if not os.path.isdir(_API_TRACKING_DIR):
         return None
-    latest_db, latest_dt = None, None
+    days = []
     for name in os.listdir(_API_TRACKING_DIR):
         if not name.startswith("api_"):
             continue
@@ -997,11 +1001,33 @@ def _get_latest_api_db():
             day_dt = _dt.strptime(name[4:], "%d-%m-%Y")
         except ValueError:
             continue
-        files = sorted(f for f in os.listdir(day_path) if f.endswith(".db") and os.path.isfile(os.path.join(day_path, f)))
-        if files and (latest_dt is None or day_dt > latest_dt):
-            latest_dt = day_dt
-            latest_db = os.path.join(day_path, files[-1])
-    return latest_db
+        days.append((day_dt, day_path))
+
+    for _, day_path in sorted(days, reverse=True):
+        try:
+            files = sorted(
+                (f for f in os.listdir(day_path) if f.endswith(".db") and f.lower() != "coverage.db"),
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for filename in files:
+            db_path = os.path.join(day_path, filename)
+            try:
+                if not os.path.isfile(db_path) or os.path.getsize(db_path) == 0:
+                    continue
+                uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+                    row = conn.execute(
+                        "SELECT 1 FROM player_stats "
+                        "WHERE username IS NOT NULL AND uuid IS NOT NULL "
+                        "AND TRIM(COALESCE(guild_rank, '')) != '' LIMIT 1"
+                    ).fetchone()
+                if row:
+                    return db_path
+            except (OSError, sqlite3.Error):
+                continue
+    return None
 
 
 def _is_player_api_off(snapshot):
