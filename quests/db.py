@@ -72,6 +72,9 @@ def ensure_schema() -> None:
                     progress_start INTEGER,
                     progress_end INTEGER,
                     progress_delta INTEGER,
+                    progress_metric_key TEXT,
+                    progress_target INTEGER,
+                    progress_started_at TEXT,
                     base_ep INTEGER NOT NULL,
                     le_amount INTEGER NOT NULL,
                     ep_per_le INTEGER NOT NULL,
@@ -135,7 +138,8 @@ def ensure_schema() -> None:
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at TEXT NOT NULL,
                     resolved_at TEXT,
-                    resolved_by TEXT
+                    resolved_by TEXT,
+                    rejection_reason TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS quest_settings (
@@ -160,6 +164,16 @@ def ensure_schema() -> None:
             }
             if "reward_error" not in columns:
                 conn.execute("ALTER TABLE claims ADD COLUMN reward_error TEXT")
+            for column, kind in (
+                ("progress_metric_key", "TEXT"),
+                ("progress_target", "INTEGER"),
+                ("progress_started_at", "TEXT"),
+            ):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE claims ADD COLUMN {column} {kind}")
+            approval_columns = {row[1] for row in conn.execute("PRAGMA table_info(quest_approvals)")}
+            if "rejection_reason" not in approval_columns:
+                conn.execute("ALTER TABLE quest_approvals ADD COLUMN rejection_reason TEXT")
             conn.commit()
         finally:
             conn.close()

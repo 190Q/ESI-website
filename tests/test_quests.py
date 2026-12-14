@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
-from quests import access, announcement, service
+from quests import access, announcement, db, service
 from shop import cycle_announcement
 
 
@@ -316,7 +316,7 @@ class QuestServiceTests(unittest.TestCase):
         access.resolve_approval(first["id"], True, "Owner")
         self.assertEqual(access.effective_level("1", "Manager", 2), (1, True))
         promotion = access.pending_approvals()[0]
-        access.resolve_approval(promotion["id"], False, "Owner")
+        access.resolve_approval(promotion["id"], False, "Owner", "Not yet")
         for _ in range(3):
             self.assertEqual(access.effective_level("1", "Manager", 2), (1, False))
         self.assertEqual(access.pending_approvals(), [])
@@ -328,6 +328,115 @@ class QuestServiceTests(unittest.TestCase):
         self.assertEqual(access.effective_level("1", "Manager", 2), (1, False))
         access.set_permission("1", None, "Owner")
         self.assertEqual(access.effective_level("1", "Manager", 2), (2, False))
+
+    def test_queue_includes_original_manual_and_tracked_proof(self):
+        tracked = service.admin_upsert_quest(
+            {"title": "Tracked", "cadence": "weekly", "metric_key": "wars", "metric_target": 3}, "Manager",
+        )["quest"]
+        manual = service.admin_upsert_quest({"title": "Manual", "cadence": "weekly"}, "Manager")["quest"]
+        for quest in (tracked, manual):
+            service.admin_set_quest_active(quest["id"], "active", "Manager")
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_metric_at_or_before", side_effect=[10, 14]), \
+             patch.object(service, "_player_rank", return_value="recruit"), \
+             patch.object(service, "admin_adjust_ep", return_value={}), \
+             patch.object(service, "_award_quest_points", return_value={}), \
+             patch.object(service, "_send_quest_card"):
+            tracked_claim = service.submit_claim("123", tracked["id"], "ep_le")["claim"]
+            manual_claim = service.submit_claim("123", manual["id"], "ep_le", proof_note="Manual evidence")["claim"]
+            service.admin_review_claim(manual_claim["id"], "approve", "Manager")
+
+        service.admin_upsert_quest(
+            {"title": "Tracked", "cadence": "weekly", "metric_key": "caves", "metric_target": 20},
+            "Manager", tracked["id"],
+        )
+        tickets = {item["claim_id"]: item for item in service.admin_list_queue()["le_tickets"]}
+        proof = tickets[tracked_claim["id"]]
+        self.assertEqual((proof["quest_title"], proof["progress_metric_key"], proof["progress_target"]),
+                         ("Tracked", "wars", 3))
+        self.assertEqual((proof["progress_start"], proof["progress_end"], proof["progress_delta"]), (10, 14, 4))
+        self.assertEqual(proof["progress_started_at"], tracked["starts_at"])
+        self.assertFalse(proof["progress_metric_inferred"])
+        self.assertEqual(tickets[manual_claim["id"]]["proof_note"], "Manual evidence")
+
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        with routes.app.test_request_context("/"), \
+             patch.object(routes, "_require_login", return_value=({"id": "1", "roles": []}, None)):
+            self.assertEqual(routes.admin_quests_claim_proof.__wrapped__(tracked_claim["id"])[1], 403)
+            access.set_permission("1", 1, "Owner")
+            response = routes.admin_quests_claim_proof.__wrapped__(tracked_claim["id"])
+            self.assertEqual(response.get_json()["progress_metric_key"], "wars")
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(routes.admin_quests_claim_proof.__wrapped__(manual_claim["id"])[1], 404)
+
+        with service.db_conn(write=True) as conn:
+            conn.execute("UPDATE claims SET status = 'pending', progress_metric_key = NULL, progress_target = NULL "
+                         "WHERE id = ?", (tracked_claim["id"],))
+        legacy = service.admin_list_queue()["pending_claims"][0]
+        self.assertTrue(legacy["progress_metric_inferred"])
+        self.assertEqual((legacy["progress_metric_key"], legacy["progress_target"]), ("caves", 20))
+
+    def test_permission_denial_requires_reason_and_notifies_user(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        access.effective_level("4", "Manager", 1)
+        approval = access.pending_approvals()[0]
+        owner = {"id": "9", "username": "Owner", "roles": []}
+        with patch.dict(os.environ, {"OWNER": "9"}), \
+             patch.object(routes, "_require_login", return_value=(owner, None)), \
+             patch.object(routes, "_dm_in_background") as dm:
+            with routes.app.test_request_context("/", method="POST", json={}):
+                self.assertEqual(routes.admin_quests_resolve_privilege.__wrapped__(approval["id"], "reject")[1], 400)
+            self.assertEqual(len(access.pending_approvals()), 1)
+            with routes.app.test_request_context("/", method="POST", json={"reason": "  Needs more experience  "}):
+                self.assertEqual(routes.admin_quests_resolve_privilege.__wrapped__(approval["id"], "reject")[1], 200)
+            dm.assert_called_once_with("4", "Your Manage Quests permission request was denied. Reason: Needs more experience")
+        with service.db_conn() as conn:
+            row = conn.execute("SELECT status, rejection_reason FROM quest_approvals WHERE id = ?",
+                               (approval["id"],)).fetchone()
+            self.assertEqual(tuple(row), ("rejected", "Needs more experience"))
+        log = service.admin_query_logs({"view": "changes", "action": "quest_permission_rejected"})["logs"][0]
+        self.assertEqual(log["display_details"]["reason"], "Needs more experience")
+
+    @unittest.skipUnless(sqlite3.sqlite_version_info >= (3, 35), "SQLite DROP COLUMN is unavailable")
+    def test_existing_quest_database_receives_proof_columns(self):
+        service.admin_upsert_quest({"title": "Existing", "cadence": "weekly"}, "Manager")
+        with service.db_conn(write=True) as conn:
+            for column in ("progress_metric_key", "progress_target", "progress_started_at"):
+                conn.execute(f"ALTER TABLE claims DROP COLUMN {column}")
+            conn.execute("ALTER TABLE quest_approvals DROP COLUMN rejection_reason")
+        db._init_done = False
+        service.ensure_quests_db()
+        with service.db_conn() as conn:
+            claim_columns = {row[1] for row in conn.execute("PRAGMA table_info(claims)")}
+            approval_columns = {row[1] for row in conn.execute("PRAGMA table_info(quest_approvals)")}
+            self.assertTrue({"progress_metric_key", "progress_target", "progress_started_at"} <= claim_columns)
+            self.assertIn("rejection_reason", approval_columns)
+            self.assertEqual(conn.execute("SELECT title FROM quests").fetchone()[0], "Existing")
+
+    def test_failed_tracked_claim_can_be_denied_with_a_reason(self):
+        quest = service.admin_upsert_quest(
+            {"title": "Tracked", "cadence": "weekly", "metric_key": "guild_raids_wtp", "metric_target": 3},
+            "Manager",
+        )["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        progress = {"complete": True, "start": 10, "end": 14, "current": 4, "target": 3,
+                    "tracking_since": "2026-12-01T14:00:00+00:00"}
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_progress_for_quest", return_value=progress), \
+             patch.object(service, "_grant_rewards", side_effect=RuntimeError("Unable to reward")), \
+             patch.object(service, "_send_quest_card") as notify:
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quest["id"], "ep_le")
+            claim = service.admin_list_queue()["pending_claims"][0]
+            self.assertEqual(claim["progress_started_at"], progress["tracking_since"])
+            with self.assertRaises(service.QuestError):
+                service.admin_review_claim(claim["id"], "reject", "Manager", " ")
+            result = service.admin_review_claim(claim["id"], "reject", "Manager", "  Evidence incomplete  ")
+            self.assertEqual(result["claim"]["rejection_reason"], "Evidence incomplete")
+            self.assertEqual(service.list_player_claims("123")[0]["rejection_reason"], "Evidence incomplete")
+            self.assertIn("Evidence incomplete", notify.call_args.kwargs["fallback_text"])
 
     def test_user_controls_and_owner_approvals_enforce_hierarchy(self):
         with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):

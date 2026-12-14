@@ -299,6 +299,7 @@
     var start = Date.parse(quest.starts_at || '');
     var end = Date.parse(quest.ends_at || '');
     var submitted = Date.parse((quest.active_claim || {}).created_at || '');
+    var latestClaim = (board.claims || []).find(function (claim) { return claim.quest_id === quest.id; });
     var alternate = window.QuestArt.rewardText(quest, 'all_ep');
     var canChooseAllEp = !!quest.allow_ep_alternative && Number(quest.le_amount || 0) > 0 &&
       alternate !== 'No rewards';
@@ -324,6 +325,8 @@
         detail('Status', status.text) +
         (isFinite(submitted) ? detail('Claim submitted', formatDate(submitted)) : '') +
       '</dl>' + (quest.block_reason ? '<p class="quest-detail-note">' + esc(quest.block_reason) + '</p>' : '') +
+      (latestClaim && latestClaim.status === 'rejected' && latestClaim.rejection_reason
+        ? '<p class="quest-detail-note">Last claim denied: ' + esc(latestClaim.rejection_reason) + '</p>' : '') +
       '</section>' +
       '<section class="quest-detail-section"><h3>Completion</h3>' +
         '<p class="quest-detail-note">' + esc(verification) + '</p>' + target + renderProgress(quest) +

@@ -508,9 +508,49 @@
     if (/^https?:\/\//i.test(claim.proof_url || '') || /^\/uploads\/[a-f0-9]{16}_[^/?#\s]+$/i.test(claim.proof_url || '')) {
       links.push('<a href="' + esc(claim.proof_url) + '" target="_blank" rel="noopener">Open proof</a>');
     }
-    if (claim.proof_note) links.push('<span>' + esc(claim.proof_note) + '</span>');
+    if (claim.proof_note) links.push('<span>Proof note: ' + esc(claim.proof_note).replace(/\r?\n/g, '<br>') + '</span>');
+    if (claim.is_override) links.push('<span>Staff override' +
+      (claim.override_note ? ': ' + esc(claim.override_note) : '') + '</span>');
+    if (claim.progress_delta != null) {
+      var metric = claim.progress_metric_label || 'Tracked progress';
+      var target = claim.progress_target == null ? '' : ' / ' + Number(claim.progress_target).toLocaleString('en-GB');
+      links.push('<span>Automatic proof: ' + esc(metric) + ' &mdash; ' +
+        Number(claim.progress_delta).toLocaleString('en-GB') + target +
+        (claim.progress_start != null && claim.progress_end != null
+          ? ' (from ' + Number(claim.progress_start).toLocaleString('en-GB') +
+            ' to ' + Number(claim.progress_end).toLocaleString('en-GB') + ')' : '') + '</span>');
+      if (claim.progress_metric_inferred) {
+        links.push('<span>The original metric and target were not recorded; those shown are the current quest settings.</span>');
+      }
+      if (claim.progress_started_at) links.push('<span>Tracking window starts ' + esc(formatDate(claim.progress_started_at)) + '</span>');
+      var graphMetrics = {
+        wars: 'wars', dungeons_total: 'dungeons', raids_total: 'raids',
+        mobs_killed: 'mobsKilled', chests_found: 'chestsFound', world_events: 'worldEvents',
+        caves: 'caves', completed_quests: 'questsDone',
+      };
+      var key = claim.progress_metric_key || '';
+      var graphMetric = key.indexOf('guild_raids_') === 0 ? 'guildRaids' : graphMetrics[key];
+      if (claim.username) {
+        var params = new URLSearchParams({ view: 'global' });
+        params.set('quest_proof', claim.claim_id || claim.id);
+        if (graphMetric) params.set('metrics', graphMetric);
+        var start = Date.parse(claim.progress_started_at || '');
+        if (isFinite(start)) {
+          params.set('range', Math.min(60, Math.max(2, Math.ceil((Date.now() - start) / 86400000) + 1)));
+        }
+        links.push('<a href="/player/' + encodeURIComponent(claim.username) + '?' + esc(params.toString()) +
+          '#playerQuestProof" target="_blank" rel="noopener">Review on player panel</a>');
+        if (graphMetric) links.push('<span>Player graphs show daily activity for up to 60 days and may differ from this snapshot.</span>');
+        if (key.indexOf('guild_raids_') === 0 && key !== 'guild_raids_total') {
+          links.push('<span>The player graph shows total guild raids, not individual raid types.</span>');
+        } else if (!graphMetric) {
+          links.push('<span>This metric is not available in the player activity graph.</span>');
+        }
+      }
+    }
+    if (!links.length) links.push('<span>No proof was recorded for this claim.</span>');
     if (claim.reward_error) links.push('<span class="qa-error">' + esc(claim.reward_error) + '</span>');
-    return links.length ? '<div class="qa-proof">' + links.join('<br>') + '</div>' : '';
+    return '<div class="qa-proof">' + links.join('<br>') + '</div>';
   }
 
   function renderQueue() {
@@ -552,13 +592,13 @@
           ' | Previous: ' + esc(permissionName(entry.previous_level)) + '</div>' :
           isClaim ? '<div class="sa-q-note">' + window.QuestArt.rewardText(entry, entry.reward_choice) + '</div>' +
           proofHtml(entry) : '<div class="sa-q-metrics"><div class="sa-q-metric"><span class="sa-q-metric-label">Reward</span>' +
-          '<span class="sa-q-metric-value">' + window.QuestArt.rewardText(entry) + '</span></div></div>') +
+          '<span class="sa-q-metric-value">' + window.QuestArt.rewardText(entry) + '</span></div></div>' + proofHtml(entry)) +
           '<div class="sa-q-actions">' + (isPermission
             ? '<button class="sa-q-btn sa-q-btn--primary" data-qa-permission-decision="approve" data-id="' + esc(entry.id) + '">Approve</button>' +
-              '<button class="sa-q-btn sa-q-btn--reject" data-qa-permission-decision="reject" data-id="' + esc(entry.id) + '">Reject</button>'
+              '<button class="sa-q-btn sa-q-btn--reject" data-qa-permission-decision="reject" data-id="' + esc(entry.id) + '">Deny</button>'
             : !canEdit('queue') ? '' : isClaim
             ? '<button class="sa-q-btn sa-q-btn--primary" data-qa-approve="' + esc(entry.id) + '">Approve</button>' +
-              '<button class="sa-q-btn sa-q-btn--reject" data-qa-reject="' + esc(entry.id) + '">Reject</button>'
+              '<button class="sa-q-btn sa-q-btn--reject" data-qa-reject="' + esc(entry.id) + '">Deny</button>'
             : '<button class="sa-q-btn sa-q-btn--primary" data-qa-paid="' + esc(entry.id) + '">Mark paid</button>') +
           '</div></article>';
       }).join('') : '<div class="shop-empty sa-q-empty">No items in queue</div>');
@@ -570,16 +610,24 @@
       renderQueue();
     });
     content.querySelectorAll('[data-qa-approve]').forEach(function (button) {
-      button.addEventListener('click', function () { reviewClaim(button.getAttribute('data-qa-approve'), 'approve'); });
+      button.addEventListener('click', function () { reviewClaim(button.getAttribute('data-qa-approve')); });
     });
     content.querySelectorAll('[data-qa-reject]').forEach(function (button) {
-      button.addEventListener('click', function () { reviewClaim(button.getAttribute('data-qa-reject'), 'reject'); });
+      button.addEventListener('click', function () {
+        var id = button.getAttribute('data-qa-reject');
+        var claim = claims.find(function (entry) { return entry.id === id; });
+        openDenial('claim', id, claim && claim.reward_error);
+      });
     });
     content.querySelectorAll('[data-qa-paid]').forEach(function (button) {
       button.addEventListener('click', function () { markLePaid(button.getAttribute('data-qa-paid')); });
     });
     content.querySelectorAll('[data-qa-permission-decision]').forEach(function (button) {
       button.addEventListener('click', function () {
+        if (button.getAttribute('data-qa-permission-decision') === 'reject') {
+          openDenial('permission', button.getAttribute('data-id'));
+          return;
+        }
         button.disabled = true;
         post('/api/admin/quests/privilege-approvals/' + encodeURIComponent(button.getAttribute('data-id')) +
           '/' + button.getAttribute('data-qa-permission-decision'), {}).then(function (result) {
@@ -1234,16 +1282,44 @@
       .catch(function (error) { showToast(error.message || 'Unable to delete quest.', 'warn'); });
   }
 
-  function reviewClaim(id, action) {
-    var reason = '';
-    if (action === 'reject') {
-      reason = window.prompt('Reason for rejecting this proof claim:') || '';
-      if (!reason.trim()) return;
-    }
-    post('/api/admin/quests/claims/' + encodeURIComponent(id) + '/review', { action: action, reason: reason })
+  function openDenial(type, id, rewardError) {
+    var isClaim = type === 'claim';
+    openModal('<button type="button" class="modal-close" data-qa-modal-close aria-label="Close">&times;</button>' +
+      '<div class="shop-modal-title">Deny ' + (isClaim ? 'quest claim' : 'permission request') + '</div>' +
+      '<form id="qaDenyForm"><div class="shop-modal-body">' +
+      (rewardError ? '<p class="qa-error">Some rewards may already have been granted. Denying this claim will not undo them.</p>' : '') +
+      '<label class="shop-modal-input-label" for="qaDenyReason">Reason (required)</label>' +
+      '<textarea class="shop-modal-input" id="qaDenyReason" maxlength="300" rows="3" required></textarea>' +
+      '</div><div class="shop-modal-actions"><button type="button" class="shop-modal-btn shop-modal-btn--cancel" data-qa-modal-close>Cancel</button>' +
+      '<button type="submit" class="shop-modal-btn shop-modal-btn--confirm">Deny</button></div></form>', 'qa-user-modal');
+    var form = document.getElementById('qaDenyForm');
+    var input = document.getElementById('qaDenyReason');
+    input.focus();
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var reason = input.value.trim();
+      if (!reason) { showToast('Reason is required.', 'warn'); return; }
+      var submit = form.querySelector('[type="submit"]');
+      submit.disabled = true;
+      var url = isClaim ? '/api/admin/quests/claims/' + encodeURIComponent(id) + '/review' :
+        '/api/admin/quests/privilege-approvals/' + encodeURIComponent(id) + '/reject';
+      post(url, isClaim ? { action: 'reject', reason: reason } : { reason: reason }).then(function (result) {
+        if (!result.ok) throw new Error(result.data.error || 'Unable to deny request');
+        closeModal();
+        showToast(isClaim ? 'Quest claim denied.' : 'Permission request denied.', 'success');
+        loadAdmin(true);
+      }).catch(function (error) {
+        submit.disabled = false;
+        showToast(error.message || 'Unable to deny request.', 'warn');
+      });
+    });
+  }
+
+  function reviewClaim(id) {
+    post('/api/admin/quests/claims/' + encodeURIComponent(id) + '/review', { action: 'approve' })
       .then(function (result) {
         if (!result.ok) throw new Error(result.data.error || 'Unable to review claim');
-        showToast(action === 'approve' ? 'Quest claim approved.' : 'Quest claim rejected.', 'success');
+        showToast('Quest claim approved.', 'success');
         loadAdmin(true);
       })
       .catch(function (error) { showToast(error.message || 'Unable to review claim.', 'warn'); });

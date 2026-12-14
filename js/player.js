@@ -61,6 +61,64 @@
   }
   let pendingGraphFocus = null;
   let pendingGraphMetrics = null;
+  let questProofRequest = 0;
+
+  function clearQuestProof() {
+    questProofRequest++;
+    const proof = document.getElementById('playerQuestProof');
+    if (proof) proof.remove();
+  }
+
+  function loadQuestProof(username, claimId) {
+    clearQuestProof();
+    if (!username || !claimId) return;
+    const graph = document.getElementById('graphPanelCompare');
+    if (!graph || !graph.parentElement) return;
+    const proof = document.createElement('section');
+    proof.id = 'playerQuestProof';
+    proof.className = 'player-quest-proof';
+    proof.textContent = 'Loading quest proof...';
+    graph.parentElement.insertBefore(proof, graph);
+    const requestId = questProofRequest;
+    fetch('/api/admin/quests/claims/' + encodeURIComponent(claimId) + '/proof', { credentials: 'same-origin' })
+      .then(response => {
+        if (!response.ok) throw new Error('Proof unavailable');
+        return response.json();
+      })
+      .then(data => {
+        if (requestId !== questProofRequest) return;
+        if (String(data.username || '').toLowerCase() !== username.toLowerCase()) throw new Error('Wrong player');
+        proof.textContent = '';
+        const heading = document.createElement('strong');
+        heading.textContent = 'Automatic quest proof: ' + (data.quest_title || 'Quest');
+        proof.appendChild(heading);
+        const details = document.createElement('p');
+        const number = value => Number(value).toLocaleString('en-GB');
+        details.textContent = (data.progress_metric_label || 'Tracked progress') + ': ' +
+          number(data.progress_delta) + (data.progress_target == null ? '' : ' / ' + number(data.progress_target)) +
+          (data.progress_start == null || data.progress_end == null ? '' :
+            ' (from ' + number(data.progress_start) + ' to ' + number(data.progress_end) + ')');
+        proof.appendChild(details);
+        if (data.progress_started_at) {
+          const date = new Date(data.progress_started_at);
+          if (!isNaN(date.getTime())) {
+            const since = document.createElement('p');
+            since.textContent = 'Tracking window starts ' + date.toLocaleString('en-GB', {
+              timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+            }) + ' UTC';
+            proof.appendChild(since);
+          }
+        }
+        if (data.progress_metric_inferred) {
+          const note = document.createElement('p');
+          note.textContent = 'The original metric and target were not recorded; those shown are the current quest settings.';
+          proof.appendChild(note);
+        }
+      })
+      .catch(() => {
+        if (requestId === questProofRequest) proof.textContent = 'Quest proof is unavailable or you do not have access.';
+      });
+  }
 
   /* dom refs */
   const searchBtn   = document.getElementById('searchPlayerBtn');
@@ -601,6 +659,7 @@
 
   async function lookupPlayer(username, options) {
     if (!username) return;
+    clearQuestProof();
     trackContent('search', { scope: 'player', q: username });
     trackContent('graph', { action: 'view', graph: 'player-activity' });
     var focusDays = options && options.graphFocus && options.graphFocus.rangeDays;
@@ -3192,6 +3251,11 @@
 
   function buildPlayerQueryString() {
     var params = new URLSearchParams();
+    var proof = new URLSearchParams(window.location.search).get('quest_proof');
+    if (proof && document.getElementById('playerQuestProof') &&
+        window.location.pathname === '/player/' + encodeURIComponent(playerInput.value.trim())) {
+      params.set('quest_proof', proof);
+    }
     var view = state.currentView || 'global';
     if (view && view !== 'global') params.set('view', view);
     if (compareGraph && Array.isArray(compareGraph.metrics) && compareGraph.metrics.length) {
@@ -3259,7 +3323,7 @@
       range = Math.max(min, Math.min(max, rawRange));
     }
 
-    return { view: view, metrics: metrics, range: range };
+    return { view: view, metrics: metrics, range: range, questProof: sp.get('quest_proof') };
   }
 
   function applyPlayerStateFromQuery(parsed) {
@@ -3317,8 +3381,12 @@
       }
       // Apply view/range immediately
       if (parsed) applyPlayerStateFromQuery(parsed);
+      loadQuestProof(username, parsed && parsed.questProof);
     } else if (panel === 'player') {
       playerInput.value = '';
+      clearQuestProof();
+    } else {
+      clearQuestProof();
     }
     if (window.switchToPanel) window.switchToPanel(panel);
     reportDeepLink(panel);

@@ -900,6 +900,13 @@ def submit_claim(
             "progress_start": (progress or {}).get("start"),
             "progress_end": (progress or {}).get("end"),
             "progress_delta": (progress or {}).get("current"),
+            "progress_metric_key": quest.get("metric_key") if progress else None,
+            "progress_target": (progress or {}).get("target"),
+            "progress_started_at": (
+                (progress or {}).get("tracking_since") or quest.get("starts_at") or (
+                    quest.get("created_at") if quest.get("metric_key") in _GUILD_RAID_COLUMNS else None
+                )
+            ) if progress else None,
             "base_ep": base_ep,
             "le_amount": le_amount,
             "ep_per_le": ep_per_le,
@@ -918,12 +925,14 @@ def submit_claim(
             INSERT INTO claims (
                 id, quest_id, discord_id, uuid, username, reward_choice, status,
                 proof_url, proof_note, progress_start, progress_end, progress_delta,
+                progress_metric_key, progress_target, progress_started_at,
                 base_ep, le_amount, ep_per_le, converted_ep, quest_points,
                 quest_title, quest_cadence, quest_ends_at, is_override,
                 created_at, updated_at, rewarded_at
             ) VALUES (
                 :id, :quest_id, :discord_id, :uuid, :username, :reward_choice, :status,
                 :proof_url, :proof_note, :progress_start, :progress_end, :progress_delta,
+                :progress_metric_key, :progress_target, :progress_started_at,
                 :base_ep, :le_amount, :ep_per_le, :converted_ep, :quest_points,
                 :quest_title, :quest_cadence, :quest_ends_at, :is_override,
                 :created_at, :updated_at, :rewarded_at
@@ -1203,16 +1212,35 @@ def admin_delete_quest(quest_id: str, actor: str) -> dict:
 def admin_list_queue() -> dict:
     with db_conn() as conn:
         pending = [row_to_dict(r) for r in conn.execute(
-            "SELECT * FROM claims WHERE status = 'pending' ORDER BY created_at ASC"
+            "SELECT c.*, q.metric_key AS current_metric_key, q.metric_target AS current_metric_target "
+            "FROM claims c LEFT JOIN quests q ON q.id = c.quest_id "
+            "WHERE c.status = 'pending' ORDER BY c.created_at ASC"
         ).fetchall()]
         le_tickets = [row_to_dict(r) for r in conn.execute(
-            "SELECT * FROM le_tickets WHERE status = 'pending' ORDER BY created_at ASC"
+            "SELECT t.*, c.quest_title, c.proof_url, c.proof_note, c.is_override, c.override_note, "
+            "c.progress_start, c.progress_end, c.progress_delta, c.progress_metric_key, c.progress_target, "
+            "c.progress_started_at, c.created_at AS claim_created_at, "
+            "q.metric_key AS current_metric_key, q.metric_target AS current_metric_target "
+            "FROM le_tickets t JOIN claims c ON c.id = t.claim_id LEFT JOIN quests q ON q.id = c.quest_id "
+            "WHERE t.status = 'pending' ORDER BY t.created_at ASC"
         ).fetchall()]
+    for item in pending + le_tickets:
+        recorded_key = item.get("progress_metric_key")
+        item["progress_metric_inferred"] = bool(item.get("progress_delta") is not None and not recorded_key)
+        if item["progress_metric_inferred"]:
+            item["progress_metric_key"] = item.get("current_metric_key")
+            item["progress_target"] = item.get("current_metric_target")
+        item["progress_metric_label"] = (
+            _METRIC_COLUMNS.get(item.get("progress_metric_key")) or (None, None)
+        )[1]
+        item.pop("current_metric_key", None)
+        item.pop("current_metric_target", None)
     return {"pending_claims": pending, "le_tickets": le_tickets}
 
 
 def admin_review_claim(claim_id: str, action: str, actor: str, reason: str | None = None) -> dict:
     action = (action or "").strip().lower()
+    reason = str(reason or "").strip()[:300]
     if action not in ("approve", "reject"):
         raise QuestError("action must be approve or reject")
     with db_conn(write=True) as conn:
@@ -1224,17 +1252,20 @@ def admin_review_claim(claim_id: str, action: str, actor: str, reason: str | Non
             raise QuestError("Claim is not pending", 409)
         now = _ISO()
         if action == "reject":
-            if not (reason or "").strip():
+            if not reason:
                 raise QuestError("Rejection reason is required")
             conn.execute(
                 """
                 UPDATE claims SET status = 'rejected', rejection_reason = ?, reviewed_by = ?,
                 reviewed_at = ?, updated_at = ? WHERE id = ?
                 """,
-                ((reason or "").strip()[:300], actor, now, now, claim_id),
+                (reason, actor, now, now, claim_id),
             )
             _log(conn, actor, "claim_rejected", claim_id, {"reason": reason})
             claim["status"] = "rejected"
+            claim["rejection_reason"] = reason
+            claim["reviewed_by"] = actor
+            claim["reviewed_at"] = now
         else:
             conn.execute(
                 """

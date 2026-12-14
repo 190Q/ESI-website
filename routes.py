@@ -3010,6 +3010,25 @@ def admin_quests_queue():
     return jsonify(result)
 
 
+@app.route("/api/admin/quests/claims/<claim_id>/proof")
+@rate_limit(60)
+def admin_quests_claim_proof(claim_id):
+    _, err = _require_quest_admin("queue")
+    if err:
+        return err
+    queue = _admin_quest_queue()
+    claim = next((item for item in queue["pending_claims"] if item["id"] == claim_id), None)
+    if not claim:
+        claim = next((item for item in queue["le_tickets"] if item["claim_id"] == claim_id), None)
+    if not claim or claim.get("progress_delta") is None:
+        return jsonify({"error": "Queued automatic proof not found"}), 404
+    fields = ("username", "quest_title", "progress_metric_key", "progress_metric_label", "progress_metric_inferred",
+              "progress_target", "progress_start", "progress_end", "progress_delta", "progress_started_at")
+    response = jsonify({field: claim.get(field) for field in fields})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.route("/api/admin/quests/claims/<claim_id>/review", methods=["POST"])
 @rate_limit(20, 60)
 def admin_quests_review_claim(claim_id: str):
@@ -3243,6 +3262,12 @@ def admin_quests_resolve_privilege(approval_id, decision):
         return jsonify({"error": "Only the owner can review permission requests"}), 403
     if decision not in ("approve", "reject"):
         return jsonify({"error": "Invalid decision"}), 400
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Invalid request body"}), 400
+    reason = str(body.get("reason") or "").strip()[:300]
+    if decision == "reject" and not reason:
+        return jsonify({"error": "Reason is required"}), 400
     if decision == "approve":
         approval = next((entry for entry in _quest_access.pending_approvals() if entry["id"] == approval_id), None)
         if approval:
@@ -3251,7 +3276,9 @@ def admin_quests_resolve_privilege(approval_id, decision):
                 return jsonify({"error": "Unable to verify the user's Discord roles"}), 503
             if role_level < approval["requested_level"]:
                 return jsonify({"error": "The user's Discord roles no longer match this request"}), 409
-    result = _quest_access.resolve_approval(approval_id, decision == "approve", _quest_actor(user))
+    result = _quest_access.resolve_approval(approval_id, decision == "approve", _quest_actor(user), reason)
+    if result.get("ok") and decision == "reject":
+        _dm_in_background(result["discord_id"], f"Your Manage Quests permission request was denied. Reason: {reason}")
     return jsonify(result), 200 if result.get("ok") else 400
 
 

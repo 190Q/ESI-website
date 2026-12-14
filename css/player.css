@@ -142,6 +142,20 @@
   background: linear-gradient(90deg, transparent, var(--gold), transparent);
 }
 
+.player-quest-proof {
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-mid);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-dim);
+  font-size: 0.85rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.player-quest-proof strong { display: block; color: var(--gold-light); }
+.player-quest-proof p { margin: 5px 0 0; }
+
 .profile-avatar-wrap {
   flex-shrink: 0;
   width: 80px;

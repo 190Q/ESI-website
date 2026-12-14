@@ -82,7 +82,10 @@ def pending_approvals():
         ).fetchall()]
 
 
-def resolve_approval(approval_id, approved, actor):
+def resolve_approval(approval_id, approved, actor, reason=None):
+    reason = str(reason or "").strip()[:300]
+    if not approved and not reason:
+        return {"error": "Reason is required"}
     with db_conn(write=True) as conn:
         row = conn.execute(
             "SELECT * FROM quest_approvals WHERE id = ? AND status = 'pending'", (approval_id,),
@@ -91,8 +94,8 @@ def resolve_approval(approval_id, approved, actor):
             return {"error": "Approval not found or already resolved"}
         status = "approved" if approved else "rejected"
         conn.execute(
-            "UPDATE quest_approvals SET status = ?, resolved_at = ?, resolved_by = ? WHERE id = ?",
-            (status, _now(), actor, approval_id),
+            "UPDATE quest_approvals SET status = ?, resolved_at = ?, resolved_by = ?, rejection_reason = ? WHERE id = ?",
+            (status, _now(), actor, reason if not approved else None, approval_id),
         )
         if approved:
             conn.execute(
@@ -101,7 +104,7 @@ def resolve_approval(approval_id, approved, actor):
                 (row["discord_id"], row["requested_level"]),
             )
         _log(conn, actor, "quest_permission_" + status, row["discord_id"], {
-            "username": row["username"], "level": row["requested_level"],
+            "username": row["username"], "level": row["requested_level"], **({"reason": reason} if not approved else {}),
         })
     return {"ok": True, "discord_id": row["discord_id"]}
 

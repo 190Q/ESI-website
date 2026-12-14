@@ -40,6 +40,8 @@ class QuestBrowserTests(unittest.TestCase):
         self.admin_state = None
         self.admin_users = None
         self.approvals = []
+        self.queue = None
+        self.board_claims = []
         self.log_entries = []
         self.quest = {
             "id": "first", "title": "First quest", "description": "Complete a task",
@@ -111,7 +113,7 @@ class QuestBrowserTests(unittest.TestCase):
                     {"key": "guild_raids_wtp", "label": "Guild raids: WTP"},
                 ]}
             elif path == "/api/admin/quests/queue":
-                response = {"pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "First quest",
+                response = self.queue or {"pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "First quest",
                                                 "base_ep": 0, "le_amount": 4, "reward_choice": "ep_le",
                                                 "proof_url": "/uploads/0123456789abcdef_proof.png"}],
                             "le_tickets": [{"id": "ticket", "username": "Bob", "quest_title": "First quest", "le_amount": 4}],
@@ -127,6 +129,7 @@ class QuestBrowserTests(unittest.TestCase):
                 response = {"logs": self.log_entries}
             elif path == "/api/quests/me":
                 response = {"linked": True, "cycle_ends_at": self.cycle_ends,
+                            "claims": self.board_claims,
                             "quests": [dict(quest, status="active", is_open=True)
                                        for quest in [self.quest] + self.extra_quests]}
             else:
@@ -159,6 +162,118 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertIn("Show Claims: No", rows.nth(2).locator("[data-label=Details]").inner_text())
         self.assertNotIn("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", rows.first.inner_text())
         self.assertNotIn("[object Object]", page.locator(".qa-log-table").inner_text())
+        self.assertEqual(self.errors, [])
+
+    def test_automatic_proof_opens_on_player_panel(self):
+        page = self.browser.new_page(viewport={"width": 1200, "height": 850})
+        self.addCleanup(page.close)
+
+        def route(route):
+            path = urlparse(route.request.url).path
+            if path == "/player/Bob":
+                route.fulfill(content_type="text/html", body=(ROOT / "index.html").read_text(encoding="utf-8"))
+                return
+            if path.startswith(("/api/", "/auth/")):
+                if path == "/api/admin/quests/claims/tracked-claim/proof":
+                    data = {"username": "Bob", "quest_title": "Tracked <quest>", "progress_metric_label": "Wars",
+                            "progress_delta": 4, "progress_target": 3, "progress_start": 10, "progress_end": 14}
+                elif path == "/api/player/Bob":
+                    data = {"username": "Bob", "uuid": "player-b", "guild": {"prefix": "ESI"},
+                            "globalData": {"wars": 14}, "characters": {}}
+                elif path == "/api/guild/activity":
+                    data = {"members": {"bob": {"data": [1, 2], "wars": [1, 4]}}}
+                elif path in ("/auth/session", "/auth/refresh"):
+                    data = {"loggedIn": True, "user": {"id": "123", "roles": []}}
+                else:
+                    data = {}
+                route.fulfill(content_type="application/json", body=json.dumps(data))
+                return
+            file = ROOT / path.lstrip("/")
+            if path.startswith(("/assets/", "/js/", "/css/", "/public/", "/images/")) and file.is_file():
+                route.fulfill(content_type=mimetypes.guess_type(file.name)[0] or "application/octet-stream",
+                              body=file.read_bytes())
+                return
+            route.abort()
+
+        page.route("**/*", route)
+        page.goto("http://quests.test/player/Bob?quest_proof=tracked-claim&metrics=wars&range=7#playerQuestProof")
+        proof = page.locator("#playerQuestProof")
+        proof.wait_for()
+        page.wait_for_function("document.querySelector('#playerQuestProof')?.textContent.includes('Wars: 4 / 3')")
+        self.assertIn("Tracked <quest>", proof.inner_text())
+        self.assertEqual(proof.locator("quest").count(), 0)
+        page.wait_for_function("document.querySelector('#graphMetricRows select')?.value === 'wars'")
+        self.assertEqual(page.locator("#graphDaysRange").input_value(), "7")
+        page.locator("#graphDaysRange").evaluate("""el => {
+            el.value = '10'; el.dispatchEvent(new Event('input', {bubbles: true}));
+        }""")
+        self.assertEqual(parse_qs(urlparse(page.url).query)["quest_proof"], ["tracked-claim"])
+        page.reload()
+        page.wait_for_function("document.querySelector('#playerQuestProof')?.textContent.includes('Wars: 4 / 3')")
+        page.locator("#playerInput").fill("Alice")
+        page.locator("#searchPlayerBtn").click()
+        self.assertEqual(page.locator("#playerQuestProof").count(), 0)
+
+    def test_queue_proof_and_reasoned_denials(self):
+        page = self.page
+        self.admin_state = {"can_manage": True, "can_toggle": True, "level": 3,
+                            "settings": {"enabled": True}, "effective_admin_settings": {}}
+        self.queue = {
+            "pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "Manual",
+                                "proof_note": "Evidence <safe>", "reward_error": "Reward failed"}],
+            "le_tickets": [{"id": "ticket", "claim_id": "tracked-claim", "username": "Bob", "quest_title": "Tracked",
+                            "le_amount": 4, "progress_metric_key": "wars", "progress_metric_label": "Wars",
+                            "progress_start": 10, "progress_end": 14, "progress_delta": 4,
+                            "progress_target": 3, "progress_started_at": datetime.now(timezone.utc).isoformat()}],
+            "privilege_approvals": [{"id": "approval", "username": "Carol", "discord_id": "456",
+                                     "requested_level": 1, "previous_level": 0}],
+        }
+        page.evaluate("window.questsAdminOnLogin()")
+        page.locator("#qaMaintenance").wait_for()
+        page.locator("[data-qa-tab=queue]").click()
+        page.wait_for_function("document.querySelectorAll('.sa-q-card').length === 3")
+        manual = page.locator(".sa-q-card").filter(has_text="Manual")
+        tracked = page.locator(".sa-q-card").filter(has_text="Tracked")
+        self.assertIn("Evidence <safe>", manual.inner_text())
+        self.assertEqual(manual.locator("safe").count(), 0)
+        self.assertIn("Wars", tracked.inner_text())
+        self.assertIn("4 / 3 (from 10 to 14)", tracked.inner_text())
+        link = tracked.locator(".qa-proof a")
+        url = urlparse(link.get_attribute("href"))
+        self.assertEqual(url.path, "/player/Bob")
+        self.assertEqual(parse_qs(url.query)["metrics"], ["wars"])
+        self.assertEqual(parse_qs(url.query)["quest_proof"], ["tracked-claim"])
+        self.assertEqual(url.fragment, "playerQuestProof")
+
+        manual.locator("[data-qa-reject]").click()
+        self.assertIn("will not undo", page.locator("#qaDenyForm").inner_text())
+        page.locator("#qaDenyReason").fill("Insufficient proof")
+        with page.expect_response(lambda response: response.url.endswith("/claims/claim/review")):
+            page.locator("#qaDenyForm [type=submit]").click()
+        self.assertTrue(any(path == "/api/admin/quests/claims/claim/review" and
+                            data == {"action": "reject", "reason": "Insufficient proof"}
+                            for _, path, data in self.calls))
+        page.locator("[data-qa-permission-decision=reject]").click()
+        page.locator("#qaDenyReason").fill("Not ready")
+        with page.expect_response(lambda response: response.url.endswith("/privilege-approvals/approval/reject")):
+            page.locator("#qaDenyForm [type=submit]").click()
+        self.assertTrue(any(path == "/api/admin/quests/privilege-approvals/approval/reject" and
+                            data == {"reason": "Not ready"} for _, path, data in self.calls))
+        self.assertEqual(self.errors, [])
+
+    def test_denied_claim_reason_is_visible_to_player(self):
+        self.board_claims = [{"quest_id": "first", "status": "rejected", "rejection_reason": "Missing <proof>"}]
+        self.page.evaluate("""() => {
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        self.page.add_script_tag(path=ROOT / "js" / "quests.js")
+        self.page.locator("[data-quest-view=first]").click()
+        modal = self.page.locator(".quest-art-modal")
+        self.assertIn("Last claim denied: Missing <proof>", modal.inner_text())
+        self.assertEqual(modal.locator("proof").count(), 0)
         self.assertEqual(self.errors, [])
 
     def test_editor_queue_players_and_override(self):
