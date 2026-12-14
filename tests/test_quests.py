@@ -1,4 +1,5 @@
 import importlib
+import io
 import json
 import logging
 import os
@@ -478,6 +479,109 @@ class QuestServiceTests(unittest.TestCase):
         self.assertTrue(legacy["progress_metric_inferred"])
         self.assertEqual((legacy["progress_metric_key"], legacy["progress_target"]), ("caves", 20))
 
+    def test_uploaded_claim_proofs_are_served_inline_by_gateway(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
+            import main
+        user = {"id": "123", "roles": []}
+        uploads = (("proof.png", b"image bytes", "image/png", "DENY"),
+                   ("proof.pdf", b"%PDF-1.4", "application/pdf", "SAMEORIGIN"),
+                   ("proof.txt", b"text", "application/octet-stream", "DENY"))
+        with patch.object(routes, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(main, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(routes, "DEV_MODE", True), \
+             patch.object(routes, "_require_login", return_value=(user, None)), \
+             patch.object(routes, "_require_quest_member", return_value=(user, None)), \
+             patch.object(routes, "_track_server"), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_send_quest_card"), \
+             patch.object(main, "_HAS_BAN", False), \
+             patch.object(main, "_record_request", None), \
+             patch.object(main, "_ensure_session_cookie", None):
+            routes_client = routes.app.test_client()
+            gateway_client = main.app.test_client()
+            urls = []
+            for filename, contents, mimetype, frame in uploads:
+                with self.subTest(filename=filename):
+                    with closing(routes_client.post(
+                        "/api/upload", data={"file": (io.BytesIO(contents), filename)},
+                        content_type="multipart/form-data",
+                    )) as uploaded:
+                        self.assertEqual(uploaded.status_code, 200)
+                        url = uploaded.get_json()["url"]
+                    if filename != "proof.txt":
+                        quest = service.admin_upsert_quest(
+                            {"title": filename, "cadence": "weekly"}, "Manager",
+                        )["quest"]
+                        service.admin_set_quest_active(quest["id"], "active", "Manager")
+                        with closing(routes_client.post(
+                            "/api/quests/" + quest["id"] + "/claim",
+                            json={"reward_choice": "ep_le", "proof_url": url},
+                        )) as submitted:
+                            self.assertEqual(submitted.status_code, 200)
+                            self.assertEqual(submitted.get_json()["claim"]["proof_url"], url)
+                        urls.append(url)
+                    with closing(gateway_client.get(url)) as response:
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.data, contents)
+                        self.assertEqual(response.mimetype, mimetype)
+                        disposition = "attachment" if filename == "proof.txt" else "inline"
+                        self.assertTrue(response.headers["Content-Disposition"].startswith(disposition))
+                        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+                        self.assertEqual(response.headers["X-Frame-Options"], frame)
+                        if filename != "proof.txt":
+                            self.assertEqual(response.headers["Cache-Control"], "no-store")
+                            self.assertIn("sandbox", response.headers["Content-Security-Policy"])
+            self.assertEqual({claim["proof_url"] for claim in service.admin_list_queue()["pending_claims"]},
+                             set(urls))
+            with closing(gateway_client.get("/uploads/0123456789abcdef_missing.png")) as response:
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+
+    def test_queued_uploaded_proof_preview_permissions_and_headers(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        image = "0123456789abcdef_image.png"
+        pdf = "fedcba9876543210_proof.pdf"
+        for filename, contents in ((image, b"image"), (pdf, b"%PDF-1.4")):
+            with open(os.path.join(self.temp.name, filename), "wb") as file:
+                file.write(contents)
+        queue = {
+            "pending_claims": [
+                {"id": "image", "proof_url": "/uploads/" + image},
+                {"id": "bad", "proof_url": "/uploads/0123456789abcdef_../../secret.png"},
+                {"id": "external", "proof_url": "https://example.com/proof.png"},
+                {"id": "text", "proof_url": "/uploads/0123456789abcdef_file.txt"},
+            ],
+            "le_tickets": [{"id": "ticket", "claim_id": "pdf", "proof_url": "/uploads/" + pdf}],
+        }
+        user = {"id": "1", "roles": []}
+        with patch.object(routes, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(routes, "_admin_quest_queue", return_value=queue), \
+             patch.object(routes, "_require_login", return_value=(user, None)):
+            with routes.app.test_request_context("/"):
+                self.assertEqual(routes.admin_quests_claim_proof_file.__wrapped__("image")[1], 403)
+            access.set_permission("1", 1, "Owner")
+            for claim_id, mimetype, frame in (("image", "image/png", "DENY"), ("pdf", "application/pdf", "SAMEORIGIN")):
+                with self.subTest(claim=claim_id), routes.app.test_request_context("/"):
+                    response = routes.app.process_response(routes.admin_quests_claim_proof_file.__wrapped__(claim_id))
+                    try:
+                        self.assertEqual(response.mimetype, mimetype)
+                        self.assertTrue(response.headers["Content-Disposition"].startswith("inline"))
+                        self.assertEqual(response.headers["Cache-Control"], "no-store")
+                        self.assertEqual(response.headers["X-Frame-Options"], frame)
+                        self.assertIn("sandbox", response.headers["Content-Security-Policy"])
+                    finally:
+                        response.close()
+            for claim_id in ("bad", "external", "text", "not-queued"):
+                with self.subTest(claim=claim_id), routes.app.test_request_context("/"):
+                    self.assertEqual(routes.admin_quests_claim_proof_file.__wrapped__(claim_id)[1], 404)
+            with routes.app.test_request_context("/"), \
+                 patch.object(routes, "_quest_effective_maintenance",
+                              return_value={"admin_visible": True, "show_queue_tab": False}):
+                self.assertEqual(routes.admin_quests_claim_proof_file.__wrapped__("image")[1], 403)
+
     def test_permission_denial_requires_reason_and_notifies_user(self):
         with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
             routes = importlib.import_module("routes")
@@ -732,6 +836,26 @@ class QuestServiceTests(unittest.TestCase):
 
 
 class QuestGatewayTests(unittest.TestCase):
+    def test_pdf_preview_headers_are_scoped_to_successful_proof_files(self):
+        with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
+            import main
+        proof_path = "/api/admin/quests/claims/claim/proof-file"
+        with patch.object(main, "_HAS_BAN", False), \
+             patch.object(main, "_record_request", None), \
+             patch.object(main, "_ensure_session_cookie", None):
+            for path, mimetype, status, frame in (
+                (proof_path, "application/pdf", 200, "SAMEORIGIN"),
+                (proof_path, "application/pdf", 206, "SAMEORIGIN"),
+                (proof_path, "image/png", 200, "DENY"),
+                (proof_path, "application/json", 403, "DENY"),
+                ("/api/admin/quests/claims/claim/proof", "application/pdf", 200, "DENY"),
+            ):
+                with self.subTest(path=path, status=status, mimetype=mimetype), \
+                     main.app.test_request_context(path):
+                    response = main._after_request(main.Response(status=status, mimetype=mimetype))
+                    self.assertEqual(response.headers["X-Frame-Options"], frame)
+                    self.assertEqual("sandbox" in response.headers["Content-Security-Policy"], frame == "SAMEORIGIN")
+
     def test_quest_deep_links_are_served(self):
         with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
             import main

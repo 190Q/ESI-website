@@ -1,8 +1,12 @@
 import json
+import logging
 import mimetypes
+import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 try:
@@ -41,6 +45,7 @@ class QuestBrowserTests(unittest.TestCase):
         self.admin_users = None
         self.approvals = []
         self.queue = None
+        self.live_uploads = False
         self.board_claims = []
         self.log_entries = []
         self.quest = {
@@ -89,6 +94,9 @@ class QuestBrowserTests(unittest.TestCase):
         if path == "/images/questboard.png":
             route.fulfill(content_type="image/png", body=(ROOT / "images" / "questboard.png").read_bytes())
             return
+        if urlparse(request.url).hostname == "cdn.discordapp.com" and path == "/attachments/proof.png":
+            route.fulfill(content_type="image/png", body=(ROOT / "images" / "questboard.png").read_bytes())
+            return
         if path == "/css/fonts/minecraft.css":
             route.fulfill(content_type="text/css", body=(ROOT / "css" / "fonts" / "minecraft.css").read_text())
             return
@@ -98,6 +106,17 @@ class QuestBrowserTests(unittest.TestCase):
         if path == "/api/upload":
             self.calls.append((request.method, path, None))
             route.fulfill(content_type="application/json", body=json.dumps({"url": "/uploads/0123456789abcdef_proof.png"}))
+            return
+        if path.startswith("/uploads/"):
+            if self.live_uploads:
+                route.continue_()
+                return
+            if path.endswith(("_missing.png", "_missing.pdf")):
+                route.fulfill(status=404, body="Not found")
+            elif path.lower().endswith(".pdf"):
+                route.fulfill(content_type="application/pdf", body=b"%PDF-1.4\n%%EOF")
+            else:
+                route.fulfill(content_type="image/png", body=(ROOT / "images" / "questboard.png").read_bytes())
             return
         if path.startswith("/api/"):
             data = request.post_data_json if request.method in ("POST", "PUT") else None
@@ -260,6 +279,139 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertTrue(any(path == "/api/admin/quests/privilege-approvals/approval/reject" and
                             data == {"reason": "Not ready"} for _, path, data in self.calls))
         self.assertEqual(self.errors, [])
+
+    def test_queue_previews_images_pdfs_and_external_links(self):
+        self.queue = {
+            "pending_claims": [
+                {"id": "image-claim", "username": "Alice", "quest_title": "Image",
+                 "proof_url": "/uploads/0123456789abcdef_proof.PNG", "proof_note": "Proof <note>"},
+                {"id": "missing", "username": "Bob", "quest_title": "Missing",
+                 "proof_url": "/uploads/0123456789abcdef_missing.png"},
+                {"id": "link-claim", "username": "Carol", "quest_title": "Link",
+                 "proof_url": "https://example.com/video"},
+                {"id": "discord-claim", "username": "Eve", "quest_title": "Discord",
+                 "proof_url": "https://cdn.discordapp.com/attachments/proof.png?token=signed"},
+                {"id": "text-claim", "username": "Frank", "quest_title": "Unsupported",
+                 "proof_url": "/uploads/0123456789abcdef_proof.txt"},
+            ],
+            "le_tickets": [
+                {"id": "ticket", "claim_id": "pdf-claim", "username": "David", "quest_title": "PDF",
+                 "proof_url": "/uploads/0123456789abcdef_proof.pdf"},
+                {"id": "missing-pdf", "claim_id": "missing-pdf-claim", "username": "Grace",
+                 "quest_title": "Missing PDF", "proof_url": "/uploads/0123456789abcdef_missing.pdf"},
+            ],
+        }
+        page = self.page
+        page.evaluate("""() => {
+            window.state.loggedIn = false; window.questsAdminOnLogin();
+            window.state.loggedIn = true; window.questsAdminOnLogin();
+        }""")
+        page.locator("[data-qa-tab=queue]").click()
+        image = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="image-claim"]'))
+        preview = image.locator("[data-qa-proof-image]")
+        preview.wait_for()
+        page.wait_for_function("""() => {
+            const image = document.querySelector('[data-qa-proof-image] img');
+            return image && image.complete && image.naturalWidth > 0;
+        }""")
+        self.assertEqual(preview.locator("img").get_attribute("src"),
+                         "/uploads/0123456789abcdef_proof.PNG")
+        self.assertEqual(image.get_by_text("Open proof").get_attribute("href"),
+                         "/uploads/0123456789abcdef_proof.PNG")
+        self.assertIn("Proof <note>", image.inner_text())
+        self.assertEqual(image.locator("note").count(), 0)
+        self.assertTrue(image.locator("[data-qa-approve]").is_visible())
+        preview.click()
+        modal = page.locator(".qa-proof-modal")
+        self.assertTrue(modal.is_visible())
+        self.assertEqual(modal.locator("img").get_attribute("src"),
+                         "/uploads/0123456789abcdef_proof.PNG")
+        modal.locator("[data-qa-proof-zoom]").click()
+        self.assertIn("qa-proof-modal--zoomed", modal.get_attribute("class"))
+        page.keyboard.press("Escape")
+        self.assertTrue(preview.evaluate("el => document.activeElement === el"))
+        with page.expect_response(lambda response: response.url.endswith("/claims/image-claim/review")):
+            image.locator("[data-qa-approve]").click()
+        self.assertTrue(any(path == "/api/admin/quests/claims/image-claim/review" and
+                            data == {"action": "approve"} for _, path, data in self.calls))
+
+        pdf = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-paid="ticket"]'))
+        self.assertEqual(pdf.locator("iframe").get_attribute("src"),
+                         "/uploads/0123456789abcdef_proof.pdf")
+        self.assertEqual(pdf.get_by_text("Open proof").get_attribute("href"),
+                         "/uploads/0123456789abcdef_proof.pdf")
+        self.assertTrue(pdf.locator("[data-qa-paid]").is_visible())
+        missing = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="missing"]'))
+        missing.locator(".qa-proof-image-error").wait_for(state="visible")
+        self.assertIn("file may be missing", missing.locator(".qa-proof-image-error").inner_text())
+        self.assertTrue(missing.get_by_text("Open proof").is_hidden())
+        missing_pdf = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-paid="missing-pdf"]'))
+        missing_pdf.locator(".qa-proof-pdf-error").wait_for(state="visible")
+        self.assertTrue(missing_pdf.locator("iframe").is_hidden())
+        self.assertTrue(missing_pdf.get_by_text("Open proof").is_hidden())
+        unsupported = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="text-claim"]'))
+        self.assertIn("This proof file type cannot be displayed.", unsupported.inner_text())
+        self.assertEqual(unsupported.locator(".qa-proof a").count(), 0)
+        self.assertEqual(page.get_by_text("Download original").count(), 0)
+        link = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="link-claim"]')).locator(".qa-proof a")
+        self.assertEqual(link.get_attribute("href"), "https://example.com/video")
+        discord = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="discord-claim"]'))
+        self.assertEqual(discord.locator("img").get_attribute("src"),
+                         "https://cdn.discordapp.com/attachments/proof.png?token=signed")
+        discord.locator("[data-qa-proof-image]").click()
+        self.assertTrue(page.locator(".qa-proof-modal").is_visible())
+        page.keyboard.press("Escape")
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(page.locator("#qaContent").evaluate("el => el.scrollWidth <= el.clientWidth"))
+        self.assertEqual(self.errors, [])
+
+    def test_proof_images_load_from_real_gateway(self):
+        from werkzeug.serving import make_server
+        with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
+            import main
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(main, "_UPLOAD_DIR", directory), \
+             patch.object(main, "_HAS_BAN", False), \
+             patch.object(main, "_record_request", None), \
+             patch.object(main, "_ensure_session_cookie", None):
+            image_name = "0123456789abcdef_proof.png"
+            (Path(directory) / image_name).write_bytes((ROOT / "images" / "questboard.png").read_bytes())
+            server = make_server("127.0.0.1", 0, main.app)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.live_uploads = True
+                self.queue = {
+                    "pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "Image",
+                                        "proof_url": "/uploads/" + image_name}],
+                    "le_tickets": [],
+                }
+                page = self.page
+                page.goto(f"http://127.0.0.1:{server.server_port}/")
+                page.add_script_tag(content="""
+                    window.state = {loggedIn: true, user: {id: '123'}};
+                    window.hasQuestManageAccess = () => true;
+                    window.showToast = () => {};
+                """)
+                for script in ("custom-select.js", "quest-art.js", "quests-admin.js"):
+                    page.add_script_tag(path=ROOT / "js" / script)
+                page.locator("#panel-quests-admin").evaluate("el => el.classList.add('active')")
+                page.locator("[data-qa-tab=queue]").click()
+                page.wait_for_function("""() => {
+                    const image = document.querySelector('[data-qa-proof-image] img');
+                    return image && image.complete && image.naturalWidth > 0;
+                }""")
+                with page.expect_popup() as opened:
+                    page.get_by_text("Open proof").click()
+                proof = opened.value
+                proof.wait_for_load_state()
+                self.assertEqual(proof.evaluate("document.contentType"), "image/png")
+                self.assertTrue(proof.url.endswith("/uploads/" + image_name))
+                proof.close()
+            finally:
+                server.shutdown()
+                thread.join()
+                server.server_close()
 
     def test_denied_claim_reason_is_visible_to_player(self):
         self.board_claims = [{"quest_id": "first", "status": "rejected", "rejection_reason": "Missing <proof>"}]

@@ -890,16 +890,27 @@ def _after_request(response):
             user_agent=request.headers.get("User-Agent"),
             referrer=request.headers.get("Referer"),
         )
+    quest_pdf_preview = (
+        re.fullmatch(r"/api/admin/quests/claims/[^/]+/proof-file", request.path)
+        and response.status_code in (200, 206)
+        and response.mimetype == "application/pdf"
+    )
+    inline_upload = g.get("inline_upload", False)
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        f"script-src 'self' {_get_inline_script_hashes()}; "
-        "style-src 'self' 'unsafe-inline'; "
-        "font-src 'self' data:; "
-        "img-src 'self' https://cdn.discordapp.com https://visage.surgeplay.com https://crafatar.com https://mc-heads.net data:; "
-        "connect-src 'self';"
+        "sandbox; default-src 'none'; frame-ancestors 'self'"
+        if quest_pdf_preview or inline_upload else (
+            "default-src 'self'; "
+            f"script-src 'self' {_get_inline_script_hashes()}; "
+            "style-src 'self' 'unsafe-inline'; "
+            "font-src 'self' data:; "
+            "img-src 'self' https://cdn.discordapp.com https://visage.surgeplay.com https://crafatar.com https://mc-heads.net data:; "
+            "connect-src 'self';"
+        )
     )
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Frame-Options"] = (
+        "SAMEORIGIN" if quest_pdf_preview or (inline_upload and response.mimetype == "application/pdf") else "DENY"
+    )
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     if g.get("_shop_key_request"):
         response.headers["Cache-Control"] = "no-store"
@@ -1112,6 +1123,12 @@ _ALLOWED_UPLOAD_EXTENSIONS = frozenset({
     'zip', 'gz', 'tar',
 })
 
+_INLINE_UPLOAD_TYPES = {
+    'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
+    'gif': 'image/gif', 'webp': 'image/webp', 'avif': 'image/avif',
+    'pdf': 'application/pdf',
+}
+
 _DOWNLOAD_KINDS = {
     'pdf': 'pdf', 'csv': 'csv', 'json': 'json',
     'png': 'image', 'jpg': 'image', 'jpeg': 'image', 'gif': 'image',
@@ -1127,6 +1144,11 @@ def serve_upload(filename):
     ext = safe.rsplit('.', 1)[-1].lower() if '.' in safe else ''
     if ext not in _ALLOWED_UPLOAD_EXTENSIONS:
         abort(403)
+    if ext in _INLINE_UPLOAD_TYPES:
+        resp = send_from_directory(_UPLOAD_DIR, filename, mimetype=_INLINE_UPLOAD_TYPES[ext], as_attachment=False)
+        resp.headers['Cache-Control'] = 'no-store'
+        g.inline_upload = True
+        return resp
     resp = send_from_directory(_UPLOAD_DIR, filename, as_attachment=True)
     resp.headers['Content-Type'] = 'application/octet-stream'
     resp.headers['Content-Disposition'] = f'attachment; filename="{safe}"'

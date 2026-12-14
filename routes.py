@@ -150,7 +150,7 @@ os.makedirs(_UPLOAD_DIR, exist_ok=True)
 
 @app.after_request
 def _set_security_headers(response):
-    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN" if g.get("quest_pdf_preview") else "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -815,14 +815,15 @@ def _get_inline_script_hashes():
 
 @app.after_request
 def _after(response):
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        f"script-src 'self' {_get_inline_script_hashes()}; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com data:; "
-        "img-src 'self' https://cdn.discordapp.com https://visage.surgeplay.com https://crafatar.com https://mc-heads.net data:; "
-        "connect-src 'self';"
-    )
+    if not g.get("quest_proof_preview"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            f"script-src 'self' {_get_inline_script_hashes()}; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com data:; "
+            "img-src 'self' https://cdn.discordapp.com https://visage.surgeplay.com https://crafatar.com https://mc-heads.net data:; "
+            "connect-src 'self';"
+        )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -3023,22 +3024,53 @@ def admin_quests_queue():
     return jsonify(result)
 
 
+def _queued_quest_claim(claim_id):
+    queue = _admin_quest_queue()
+    claim = next((item for item in queue["pending_claims"] if item["id"] == claim_id), None)
+    return claim or next((item for item in queue["le_tickets"] if item["claim_id"] == claim_id), None)
+
+
 @app.route("/api/admin/quests/claims/<claim_id>/proof")
 @rate_limit(60)
 def admin_quests_claim_proof(claim_id):
     _, err = _require_quest_admin("queue")
     if err:
         return err
-    queue = _admin_quest_queue()
-    claim = next((item for item in queue["pending_claims"] if item["id"] == claim_id), None)
-    if not claim:
-        claim = next((item for item in queue["le_tickets"] if item["claim_id"] == claim_id), None)
+    claim = _queued_quest_claim(claim_id)
     if not claim or claim.get("progress_delta") is None:
         return jsonify({"error": "Queued automatic proof not found"}), 404
     fields = ("username", "quest_title", "progress_metric_key", "progress_metric_label", "progress_metric_inferred",
               "progress_target", "progress_start", "progress_end", "progress_delta", "progress_started_at")
     response = jsonify({field: claim.get(field) for field in fields})
     response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/admin/quests/claims/<claim_id>/proof-file")
+@rate_limit(120)
+def admin_quests_claim_proof_file(claim_id):
+    _, err = _require_quest_admin("queue")
+    if err:
+        return err
+    claim = _queued_quest_claim(claim_id)
+    match = _re.fullmatch(r"/uploads/([a-f0-9]{16}_[\w.-]+)", (claim or {}).get("proof_url") or "", _re.I)
+    if not match:
+        return jsonify({"error": "Queued proof file not found"}), 404
+    filename = match.group(1)
+    content_types = {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif",
+        ".pdf": "application/pdf",
+    }
+    content_type = content_types.get(os.path.splitext(filename)[1].lower())
+    if not content_type:
+        return jsonify({"error": "Proof file cannot be previewed"}), 404
+    response = send_from_directory(_UPLOAD_DIR, filename, mimetype=content_type, as_attachment=False)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'; frame-ancestors 'self'"
+    g.quest_proof_preview = True
+    if content_type == "application/pdf":
+        g.quest_pdf_preview = True
     return response
 
 
