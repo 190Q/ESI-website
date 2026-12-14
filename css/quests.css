@@ -349,16 +349,14 @@
 }
 .quest-art-copy > span { flex-shrink: 0; max-width: 100%; }
 .quest-art-title { font-size: clamp(15px, 5cqi, 18px); font-weight: 700; }
+.quest-art-requirement { -webkit-line-clamp: 3; }
 .quest-art-label { align-self: flex-start; font-size: clamp(11px, 3.8cqi, 13px); font-weight: 700; }
-.quest-art-method,
-.quest-art-rewards { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.quest-art-method { font-size: clamp(11px, 3.8cqi, 13px); }
-.quest-art-rewards { font-size: clamp(12px, 4.2cqi, 15px); }
+.quest-art-rewards { overflow: hidden; font-size: clamp(12px, 4.2cqi, 15px); text-overflow: ellipsis; white-space: nowrap; }
 .quest-art-reward--ep { color: var(--blue); }
 .quest-art-reward--le { color: var(--online); }
 @container (max-width: 250px) {
-  .quest-art-title,
-  .quest-art-requirement { -webkit-line-clamp: 1; }
+  .quest-art-title { -webkit-line-clamp: 1; }
+  .quest-art-requirement { -webkit-line-clamp: 2; }
 }
 .quest-art-hint {
   position: absolute;

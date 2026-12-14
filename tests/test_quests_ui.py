@@ -534,6 +534,7 @@ class QuestBrowserTests(unittest.TestCase):
         self.page.wait_for_function("document.querySelector('#panel-quests .quest-card-image')?.naturalWidth === 700")
         self.assertEqual(self.page.locator(".quest-art-title").inner_text(), "First quest")
         self.assertEqual(self.page.locator(".quest-art-requirement").inner_text(), "Complete a task")
+        self.assertNotIn("Proof required", self.page.locator(".quest-art-copy").inner_text())
         self.assertTrue(self.page.evaluate("""() => {
             const art = document.querySelector('.quest-art-button');
             const image = art.querySelector('img');
@@ -589,6 +590,9 @@ class QuestBrowserTests(unittest.TestCase):
         }""")
         page.locator("[data-quest-view=first]").wait_for()
         self.assertEqual(page.locator(".quest-card").count(), 4)
+        self.assertNotIn("Auto-tracked", page.locator("[data-quest-view=second] .quest-art-copy").inner_text())
+        self.assertEqual(page.locator("[data-quest-view=second] .quest-art-requirement").evaluate(
+            "el => getComputedStyle(el).webkitLineClamp"), "3")
         self.assertEqual(page.locator("#panel-quests .panel-header").count(), 0)
         cards = [page.locator(".quest-card").nth(index).bounding_box() for index in range(4)]
         self.assertGreaterEqual(cards[0]["width"], 265)
@@ -639,7 +643,7 @@ class QuestBrowserTests(unittest.TestCase):
             const requirement = el.querySelector('.quest-art-requirement');
             const reward = el.querySelector('.quest-art-rewards').getBoundingClientRect();
             return parseFloat(getComputedStyle(requirement).fontSize) >= 12 &&
-                getComputedStyle(requirement).webkitLineClamp === '1' && reward.bottom <= bounds.bottom + 1;
+                getComputedStyle(requirement).webkitLineClamp === '2' && reward.bottom <= bounds.bottom + 1;
         }"""))
         page.locator("[data-quest-view=second]").click()
         self.assertEqual(page.locator(".quest-art-modal .quest-art-description").inner_text(), long_description)
@@ -758,7 +762,7 @@ class QuestBrowserTests(unittest.TestCase):
                    window.questDraws.length > 0 &&
                    window.questDraws.every(draw => draw.font.includes('Monocraft'));
         }"""))
-        self.assertTrue(page.evaluate("window.questDraws.some(draw => draw.text.includes('quest board'))"))
+        self.assertFalse(page.evaluate("window.questDraws.some(draw => draw.text.includes('quest board'))"))
         self.assertFalse(page.evaluate("window.questDraws.some(draw => draw.text.includes('in this post'))"))
         self.assertTrue(page.locator("#qaStaticSchedule").is_hidden())
         page.locator("#qaCadence + .cs-trigger").click()
@@ -775,8 +779,8 @@ class QuestBrowserTests(unittest.TestCase):
             original.getContext('2d').drawImage(document.querySelector('#background-test'), 0, 0);
             const a = canvas.getContext('2d').getImageData(0, 0, 700, 637).data;
             const b = original.getContext('2d').getImageData(0, 0, 700, 637).data;
-            const areas = [[180,105,340,42],[180,158,340,24],[190,183,320,76],
-                           [190,270,320,44],[180,327,340,24],[180,352,340,38]];
+            const areas = [[180,105,340,42],[180,158,340,24],[190,183,320,131],
+                           [180,327,340,24],[180,352,340,38]];
             let changed = 0;
             for (let y = 0; y < 637; y++) for (let x = 0; x < 700; x++) {
                 const i = (y * 700 + x) * 4;

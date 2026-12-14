@@ -154,9 +154,7 @@
       ctx.drawImage(background, 0, 0, canvas.width, canvas.height);
       drawBlock(ctx, quest.title || 'Quest title', { x: 180, y: 105, width: 340, height: 42 }, 36, heading, colours.text, true, 'center');
       drawBlock(ctx, 'Requirement:', { x: 180, y: 158, width: 340, height: 24 }, 19, heading, colours.text, true);
-      drawBlock(ctx, quest.description || 'Quest requirement', { x: 190, y: 183, width: 320, height: 76 }, 18, body, colours.text, false, 'center');
-      drawBlock(ctx, quest.metric_key ? 'Progress tracked automatically' : 'Submit proof of completion\non the quest board',
-        { x: 190, y: 270, width: 320, height: 44 }, 18, body, colours.text, false, 'center');
+      drawBlock(ctx, quest.description || 'Quest requirement', { x: 190, y: 183, width: 320, height: 131 }, 18, body, colours.text, false, 'center');
       drawBlock(ctx, 'Reward:', { x: 180, y: 327, width: 340, height: 24 }, 19, heading, colours.text, true);
       drawReward(ctx, quest, body, colours);
     }).catch(function () {

@@ -142,7 +142,6 @@
           '<span class="quest-art-title">' + esc(quest.title) + '</span>' +
           '<span class="quest-art-label">Requirement:</span>' +
           '<span class="quest-art-requirement">' + esc(quest.description || 'Quest requirement') + '</span>' +
-          '<span class="quest-art-method">' + (quest.verification === 'tracked' ? 'Auto-tracked' : 'Proof required') + '</span>' +
           '<span class="quest-art-label">Reward:</span>' +
           '<span class="quest-art-rewards">' + rewards + '</span>' +
         '</span>' +
