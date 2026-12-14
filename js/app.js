@@ -108,6 +108,7 @@
   function _frontendMaskFilterHistoryRows(historyRows, ctx) {
     var rows = Array.isArray(historyRows) ? historyRows : [];
     return rows.filter(function (row) {
+      if (row && row.source === 'quest_reward') return true;
       var metricKey = _frontendMaskReasonToMetric(row && row.reason);
       if (!metricKey) return true;
       return !_frontendMaskIsMetricMasked(ctx, metricKey);
@@ -120,11 +121,13 @@
     var isNonHr = ['recruit', 'recruiter', 'captain'].indexOf(rankName) !== -1;
     var points = 0;
     rows.forEach(function (row) {
+      if (row && row.source === 'quest_reward') return;
       points += Number((row && row.points_gained) || 0) || 0;
     });
     if (isNonHr) return points / 10;
     var clean = 0;
     rows.forEach(function (row) {
+      if (row && row.source === 'quest_reward') return;
       if (isHr ? !_frontendMaskReasonIsDirty(row && row.reason) : Number(row && row.is_dirty) !== 1) {
         clean += Number((row && row.points_gained) || 0) || 0;
       }

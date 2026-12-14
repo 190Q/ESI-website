@@ -1,3 +1,4 @@
+import json
 import mimetypes
 import unittest
 from pathlib import Path
@@ -27,6 +28,58 @@ class ModalBrowserTests(unittest.TestCase):
             route.fulfill(path=file, content_type=mimetypes.guess_type(str(file))[0] or "application/octet-stream")
             return
         route.fulfill(content_type="application/json", body="{}")
+
+    def test_quest_rewards_survive_metric_masks_without_extra_le(self):
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                self.skipTest("Playwright Chromium is not installed")
+            try:
+                browser = playwright.chromium.launch()
+            except PlaywrightError as exc:
+                self.skipTest(f"Playwright Chromium cannot start: {exc}")
+            try:
+                page = browser.new_page()
+
+                def route(request):
+                    if urlparse(request.request.url).path == "/api/frontend/metric-masks":
+                        request.fulfill(content_type="application/json", body=json.dumps({
+                            "by_username": {"player": {"questsDone": True}},
+                        }))
+                    else:
+                        self.route(request)
+
+                page.route("**/*", route)
+                page.goto("http://modals.test/")
+                page.wait_for_function("window.FrontendMetricMasks != null")
+                result = page.evaluate("""async () => {
+                    const masks = window.FrontendMetricMasks;
+                    await masks.ready;
+                    const history = [
+                        {reason: 'Event', points_gained: 5, is_dirty: 0},
+                        {reason: 'Quest', points_gained: 5, is_dirty: 1},
+                        {reason: 'Quest reward: Test', points_gained: 40, is_dirty: 1, source: 'quest_reward'},
+                        {reason: 'Quest LE converted: Test', points_gained: 60, is_dirty: 0, source: 'quest_reward'},
+                    ];
+                    const section = {points: 110, history};
+                    const board = {players: [{username: 'Player', points: 110, metric_points: {questsDone: 5}}]};
+                    const guild = masks.applyGuildPointsDataForDisplay({
+                        current_cycle: board, previous_cycle: board, both: board,
+                    });
+                    const player = masks.applyPlayerPointsDataForDisplay({
+                        username: 'Player', guild_rank: 'chief',
+                        current_cycle: section, previous_cycle: section, both: section,
+                    });
+                    return {guild: guild.current_cycle.players[0], player: player.current_cycle};
+                }""")
+                self.assertEqual(result["guild"]["points"], 105)
+                self.assertEqual(
+                    (result["player"]["points"], result["player"]["clean_ep"],
+                     result["player"]["dirty_ep"], result["player"]["le"]),
+                    (105, 65, 40, 0.5),
+                )
+                self.assertEqual(len(result["player"]["history"]), 3)
+            finally:
+                browser.close()
 
     def test_modal_backdrops_and_scrolling(self):
         with sync_playwright() as playwright:

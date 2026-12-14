@@ -19,6 +19,7 @@ import collections as _collections
 import functools as _functools
 import sqlite3 as _sqlite3
 import requests
+from contextlib import closing as _closing
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from time import time
@@ -6660,6 +6661,52 @@ def _points_fetch_player_history(uuid):
     ]
 
 
+def _points_quest_reward_history(cycle_ids):
+    if not cycle_ids or not os.path.isfile(_SHOP_DB):
+        return {}
+    start = _points_get_cycle_bounds(min(cycle_ids))[0].isoformat()
+    end = _points_get_cycle_bounds(max(cycle_ids))[1].isoformat()
+    try:
+        with _closing(_sqlite3.connect(_SHOP_DB)) as conn:
+            rows = conn.execute(
+                "SELECT uuid, amount, ep_type, reason, created_at FROM ep_adjustments "
+                "WHERE id LIKE 'quest-%' AND (id LIKE '%-base' OR id LIKE '%-converted') "
+                "AND amount > 0 AND julianday(created_at) >= julianday(?, '-1 second') "
+                "AND julianday(created_at) < julianday(?, '+1 second')",
+                (start, end),
+            ).fetchall()
+    except _sqlite3.Error:
+        return {}
+
+    rewards = {}
+    for uuid, amount, ep_type, reason, timestamp in rows:
+        uid = (uuid or "").strip().lower()
+        if not _UUID_RE.match(uid):
+            continue
+        try:
+            awarded_at = _points_datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if awarded_at.tzinfo is None:
+            awarded_at = awarded_at.replace(tzinfo=_points_timezone.utc)
+        cycle_id = next(
+            (cid for cid in cycle_ids if _points_get_cycle_bounds(cid)[0] <= awarded_at < _points_get_cycle_bounds(cid)[1]),
+            None,
+        )
+        if cycle_id is None:
+            continue
+        rewards.setdefault(uid, []).append({
+            "record_id": None,
+            "points_gained": int(amount),
+            "cycle_id": cycle_id,
+            "reason": reason,
+            "timestamp": timestamp,
+            "is_dirty": int(ep_type == "dirty"),
+            "source": "quest_reward",
+        })
+    return rewards
+
+
 def _points_calc_le(username, total_points, history, guild_ranks):
     """Mirror utils.esi_points LE logic: HR players exclude guild raids and wars from LE."""
     rank = guild_ranks.get((username or "").lower(), "")
@@ -6815,7 +6862,7 @@ def _points_rows_for_cycles(cycle_ids, guild_ranks, guild_members, guild_uuids=N
     return out
 
 
-def _points_build_leaderboard(cycle_ids, guild_ranks, guild_members, history_cache, guild_uuids=None, cycle_graid_ep_by_user=None):
+def _points_build_leaderboard(cycle_ids, guild_ranks, guild_members, history_cache, guild_uuids=None, cycle_graid_ep_by_user=None, quest_rewards=None):
     """Build a ranked leaderboard for a set of cycles with graph-fallback guild-raid EP."""
     rows = _points_rows_for_cycles(
         cycle_ids,
@@ -6825,6 +6872,28 @@ def _points_build_leaderboard(cycle_ids, guild_ranks, guild_members, history_cac
         cycle_graid_ep_by_user=cycle_graid_ep_by_user,
         history_cache=history_cache,
     )
+    quest_rewards = quest_rewards or {}
+    if quest_rewards:
+        uuid_to_name = {uid.strip().lower(): name for name, uid in (guild_uuids or {}).items() if uid}
+        matches = _load_json_file(_USERNAME_MATCHES_JSON) or {}
+        for entry in matches.values():
+            if isinstance(entry, dict) and entry.get("uuid") and entry.get("username"):
+                uuid_to_name.setdefault(entry["uuid"].strip().lower(), entry["username"])
+        name_to_uuid = {name.lower(): uid for uid, name in uuid_to_name.items()}
+        for row in rows:
+            if not row.get("uuid"):
+                uid = name_to_uuid.get((row.get("username") or "").lower())
+                if uid in quest_rewards:
+                    row["uuid"] = uid
+        seen_uuids = {(row.get("uuid") or "").strip().lower() for row in rows}
+        for uuid, rewards in quest_rewards.items():
+            if uuid in seen_uuids or not any(row["cycle_id"] in cycle_ids for row in rewards):
+                continue
+            username = uuid_to_name.get(uuid)
+            if not username or (guild_members and username.lower() not in guild_members):
+                continue
+            rows.append({"uuid": uuid, "username": username})
+
     enriched = []
     for r in rows:
         rank = guild_ranks.get((r["username"] or "").lower(), "")
@@ -6850,12 +6919,18 @@ def _points_build_leaderboard(cycle_ids, guild_ranks, guild_members, history_cac
             cycle_graid_ep_by_user or {},
             mark_dirty=is_hr is not False,
         )
-        effective_history = _points_normalize_history_for_rank(trimmed_history + synthetic_rows, is_hr)
+        cycle_history = _points_normalize_history_for_rank(trimmed_history + synthetic_rows, is_hr)
+        quest_history = [
+            h for h in quest_rewards.get((uuid or "").strip().lower(), [])
+            if h["cycle_id"] in cycle_ids
+        ]
+        effective_history = cycle_history + quest_history
         effective_points = sum(int(h.get("points_gained") or 0) for h in effective_history)
         if effective_points <= 0:
             continue
 
-        le = _points_calc_le(r["username"], effective_points, effective_history, guild_ranks)
+        cycle_points = sum(int(h.get("points_gained") or 0) for h in cycle_history)
+        le = _points_calc_le(r["username"], cycle_points, cycle_history, guild_ranks)
         dirty = sum(
             int(h.get("points_gained") or 0)
             for h in effective_history
@@ -6871,7 +6946,7 @@ def _points_build_leaderboard(cycle_ids, guild_ranks, guild_members, history_cac
             "dirty_ep": dirty,
             "le": le,
             "rank": (rank or None),
-            "metric_points": _points_metric_points_from_history(effective_history),
+            "metric_points": _points_metric_points_from_history(cycle_history),
         }
         apply_leaderboard_row_hooks(row)
         enriched.append(row)
@@ -6902,6 +6977,7 @@ def guild_points():
         previous_cycle: _points_graph_graid_ep_by_username(previous_cycle),
         current_cycle: _points_graph_graid_ep_by_username(current_cycle),
     }
+    quest_rewards = _points_quest_reward_history([previous_cycle, current_cycle])
     history_cache = {}
 
     current_board = _points_build_leaderboard(
@@ -6911,6 +6987,7 @@ def guild_points():
         history_cache,
         guild_uuids=guild_uuids,
         cycle_graid_ep_by_user=cycle_graid_ep_by_user,
+        quest_rewards=quest_rewards,
     )
     previous_board = _points_build_leaderboard(
         [previous_cycle],
@@ -6919,6 +6996,7 @@ def guild_points():
         history_cache,
         guild_uuids=guild_uuids,
         cycle_graid_ep_by_user=cycle_graid_ep_by_user,
+        quest_rewards=quest_rewards,
     )
     both_board = _points_build_leaderboard(
         [previous_cycle, current_cycle],
@@ -6927,6 +7005,7 @@ def guild_points():
         history_cache,
         guild_uuids=guild_uuids,
         cycle_graid_ep_by_user=cycle_graid_ep_by_user,
+        quest_rewards=quest_rewards,
     )
 
     current_meta = _points_cycle_meta(current_cycle)
@@ -6957,6 +7036,7 @@ def player_points(username: str):
         previous_cycle: _points_graph_graid_ep_by_username(previous_cycle),
         current_cycle: _points_graph_graid_ep_by_username(current_cycle),
     }
+    quest_rewards = _points_quest_reward_history([previous_cycle, current_cycle])
 
     # resolve uuid (by UUID, guild_uuids, points DB, or latest api db)
     uuid = None
@@ -6995,6 +7075,17 @@ def player_points(username: str):
             except Exception:
                 pass
 
+    if not uuid and quest_rewards:
+        matches = _load_json_file(_USERNAME_MATCHES_JSON) or {}
+        for entry in matches.values():
+            if not isinstance(entry, dict):
+                continue
+            uid = (entry.get("uuid") or "").strip().lower()
+            if uid in quest_rewards and (entry.get("username") or "").lower() == username.lower():
+                uuid = uid
+                resolved_name = entry["username"]
+                break
+
     uuid_to_current_name = {uid.strip().lower(): name for name, uid in (guild_uuids or {}).items() if uid}
     if uuid and uuid.strip().lower() in uuid_to_current_name:
         resolved_name = uuid_to_current_name[uuid.strip().lower()]
@@ -7027,6 +7118,7 @@ def player_points(username: str):
             history_cache,
             guild_uuids=guild_uuids,
             cycle_graid_ep_by_user=cycle_graid_ep_by_user,
+            quest_rewards=quest_rewards,
         ),
         "previous": _points_build_leaderboard(
             [previous_cycle],
@@ -7035,6 +7127,7 @@ def player_points(username: str):
             history_cache,
             guild_uuids=guild_uuids,
             cycle_graid_ep_by_user=cycle_graid_ep_by_user,
+            quest_rewards=quest_rewards,
         ),
         "both": _points_build_leaderboard(
             [previous_cycle, current_cycle],
@@ -7043,6 +7136,7 @@ def player_points(username: str):
             history_cache,
             guild_uuids=guild_uuids,
             cycle_graid_ep_by_user=cycle_graid_ep_by_user,
+            quest_rewards=quest_rewards,
         ),
     }
 
@@ -7067,7 +7161,12 @@ def player_points(username: str):
             cycle_graid_ep_by_user,
             mark_dirty=is_hr is not False,
         )
-        effective_history = _points_normalize_history_for_rank(trimmed_history + synthetic_rows, is_hr)
+        cycle_history = _points_normalize_history_for_rank(trimmed_history + synthetic_rows, is_hr)
+        quest_history = [
+            h for h in quest_rewards.get(uuid.strip().lower(), [])
+            if h["cycle_id"] in cycle_ids
+        ]
+        effective_history = cycle_history + quest_history
         pts = sum(int(h.get("points_gained") or 0) for h in effective_history)
         effective_history.sort(key=lambda h: h.get("timestamp") or "", reverse=True)
         dirty = sum(
@@ -7077,9 +7176,10 @@ def player_points(username: str):
         )
         clean = int(pts or 0) - dirty
 
-        le = _points_calc_le(resolved_name, pts, effective_history, guild_ranks)
+        cycle_points = sum(int(h.get("points_gained") or 0) for h in cycle_history)
+        le = _points_calc_le(resolved_name, cycle_points, cycle_history, guild_ranks)
         board = boards[board_key]
-        entry = next((p for p in board["players"] if p["uuid"] == uuid), None)
+        entry = next((p for p in board["players"] if (p["uuid"] or "").lower() == uuid.lower()), None)
         return {
             **meta,
             "points": pts,
@@ -7087,7 +7187,7 @@ def player_points(username: str):
             "dirty_ep": dirty,
             "le": le,
             "history": effective_history,
-            "metric_points": _points_metric_points_from_history(effective_history),
+            "metric_points": _points_metric_points_from_history(cycle_history),
             "leaderboard_position": entry["position"] if entry else None,
             "leaderboard_size": board["total_players"],
         }

@@ -6,7 +6,8 @@ from unittest import mock
 import pytest
 
 import config
-from shop import effective_points, ep_balance
+from quests import service as quest_service
+from shop import admin, effective_points, ep_balance
 
 
 PLAYER_UUID = "11111111-1111-1111-1111-111111111111"
@@ -155,3 +156,101 @@ def test_graph_recovered_raids_keep_rank_aware_classification(points_app, rank, 
     board = points_app._points_build_leaderboard([16], ranks, set(), {}, cycle_graid_ep_by_user=graph)
     player = board["players"][0]
     assert (player["clean_ep"], player["dirty_ep"]) == (expected_clean, expected_dirty)
+
+
+def test_quest_rewards_appear_in_both_panels_without_changing_shop_balance(points_app, tmp_path, monkeypatch):
+    routes = points_app
+    quest_only_uuid = "22222222-2222-2222-2222-222222222222"
+    outsider_uuid = "33333333-3333-3333-3333-333333333333"
+    snapshot = tmp_path / "snapshot.db"
+    _snapshot(snapshot)
+    with closing(sqlite3.connect(snapshot)) as conn, conn:
+        conn.execute("INSERT INTO player_stats VALUES (?, ?, 'captain', 'ESI')", ("QuestOnly", quest_only_uuid))
+
+    shop_db = tmp_path / "shop.db"
+    with closing(sqlite3.connect(shop_db)) as conn, conn:
+        ep_balance._ensure_ep_adjustments_table(conn)
+        conn.executescript(
+            """
+            CREATE TABLE bin_purchases (
+                uuid TEXT, status TEXT, purchased_at TEXT,
+                clean_ep_spent INTEGER, dirty_ep_spent INTEGER
+            );
+            CREATE TABLE donation_tickets (
+                uuid TEXT, status TEXT, dirty_ep_to_grant INTEGER,
+                resolved_at TEXT, submitted_at TEXT
+            );
+            """
+        )
+    for module in (routes, admin, ep_balance):
+        monkeypatch.setattr(module, "_SHOP_DB", str(shop_db))
+    monkeypatch.setattr(routes, "_get_latest_api_db", lambda: str(snapshot))
+    monkeypatch.setattr(ep_balance, "_get_latest_api_db", lambda: str(snapshot))
+    monkeypatch.setattr(admin, "_cfg_load_json", lambda path: {})
+    monkeypatch.setattr(admin, "_log_admin_action", lambda *args: None)
+    monkeypatch.setattr(admin, "_invalidate_users_cache", lambda: None)
+    monkeypatch.setattr(routes, "_load_json_file", lambda path: {
+        "1": {"uuid": PLAYER_UUID, "username": "Player"},
+        "2": {"uuid": quest_only_uuid, "username": "QuestOnly"},
+        "3": {"uuid": outsider_uuid, "username": "Outsider"},
+    })
+
+    previous_start, current_start = routes._points_get_cycle_bounds(16)
+    current_end = routes._points_get_cycle_bounds(17)[1]
+
+    def grant(claim_id, uuid, base, converted, rank, timestamp):
+        monkeypatch.setattr(admin, "_now_iso", lambda: timestamp.isoformat())
+        monkeypatch.setattr(quest_service, "_player_rank", lambda player_uuid: rank)
+        return quest_service._grant_rewards({
+            "id": claim_id, "quest_id": "test", "quest_title": "Test",
+            "uuid": uuid, "discord_id": "123", "base_ep": base,
+            "le_amount": 0, "converted_ep": converted, "quest_points": 0,
+            "reward_choice": "all_ep",
+        }, "Manager")
+
+    grant("previous", PLAYER_UUID, 40, 60, "chief", previous_start)
+    grant("current", PLAYER_UUID, 7, 30, "chief", current_start)
+    grant("current", PLAYER_UUID, 7, 30, "chief", current_start)
+    grant("only", quest_only_uuid, 50, 0, "captain", current_start)
+    grant("outsider", outsider_uuid, 100, 0, "captain", current_start)
+    grant("outside", PLAYER_UUID, 500, 0, "chief", current_end)
+    with closing(sqlite3.connect(shop_db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO ep_adjustments VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("manual", PLAYER_UUID, 200, "clean", "Manual adjustment", "Manager", current_start.isoformat()),
+        )
+
+    balance_before = ep_balance.fetch_ep_balance(PLAYER_UUID, points_cycle_id=16, ignore_death_tax=True)
+    assert (balance_before["clean_ep"], balance_before["dirty_ep"]) == (235, 620)
+    client = routes.app.test_client()
+    guild = client.get("/api/guild/points").get_json()
+    player = client.get("/api/player/Player/points").get_json()
+    quest_only = client.get("/api/player/QuestOnly/points").get_json()
+
+    for key, expected in (
+        ("previous_cycle", (118, 65, 53, 0.5)),
+        ("current_cycle", (55, 35, 20, 0.5)),
+        ("both", (173, 100, 73, 1.0)),
+    ):
+        section = player[key]
+        assert (section["points"], section["clean_ep"], section["dirty_ep"], section["le"]) == expected
+        board_entry = next(row for row in guild[key]["players"] if row["uuid"] == PLAYER_UUID)
+        assert (board_entry["points"], board_entry["clean_ep"], board_entry["dirty_ep"], board_entry["le"]) == expected
+        assert section["leaderboard_position"] == board_entry["position"]
+        assert section["metric_points"]["questsDone"] == 0
+
+    assert [row["points"] for row in guild["current_cycle"]["players"]] == [55, 50]
+    assert quest_only["current_cycle"]["points"] == 50
+    assert quest_only["current_cycle"]["leaderboard_position"] == 2
+    assert quest_only["previous_cycle"]["points"] == 0
+    assert len([row for row in player["both"]["history"] if row.get("source") == "quest_reward"]) == 4
+    assert ep_balance.fetch_ep_balance(PLAYER_UUID, points_cycle_id=16, ignore_death_tax=True) == balance_before
+
+    graph_board = routes._points_build_leaderboard(
+        [17], {"questonly": "captain"}, set(), {},
+        cycle_graid_ep_by_user={17: {"questonly": {"total_ep": 10, "daily_ep": []}}},
+        quest_rewards=routes._points_quest_reward_history([16, 17]),
+    )
+    graph_entries = [row for row in graph_board["players"] if row["username"].lower() == "questonly"]
+    assert len(graph_entries) == 1
+    assert (graph_entries[0]["uuid"], graph_entries[0]["points"]) == (quest_only_uuid, 60)
