@@ -39,6 +39,9 @@ def ensure_schema() -> None:
                     description TEXT NOT NULL DEFAULT '',
                     cadence TEXT NOT NULL,
                     tags TEXT NOT NULL DEFAULT '[]',
+                    visible_to_ranks TEXT,
+                    joined_from TEXT,
+                    joined_to TEXT,
                     verification TEXT NOT NULL,
                     metric_key TEXT,
                     metric_target INTEGER,
@@ -159,6 +162,10 @@ def ensure_schema() -> None:
                 CREATE INDEX IF NOT EXISTS idx_quest_approvals_discord ON quest_approvals(discord_id);
                 """
             )
+            quest_columns = {row[1] for row in conn.execute("PRAGMA table_info(quests)").fetchall()}
+            for column in ("visible_to_ranks", "joined_from", "joined_to"):
+                if column not in quest_columns:
+                    conn.execute(f"ALTER TABLE quests ADD COLUMN {column} TEXT")
             columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(claims)").fetchall()
             }

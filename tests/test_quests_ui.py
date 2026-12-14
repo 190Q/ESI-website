@@ -329,6 +329,42 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertTrue(page.locator(".su-drawer").is_visible())
         self.assertEqual(self.errors, [])
 
+    def test_quest_visibility_editor(self):
+        self.quest.update(visible_to_ranks=["knight", "!squire"],
+                          joined_from="2026-01-01", joined_to="2026-01-31")
+        page = self.page
+        page.set_viewport_size({"width": 390, "height": 844})
+        with page.expect_response(lambda response: response.url.endswith("/api/admin/quests") and
+                                  response.request.method == "GET"):
+            page.locator("[data-qa-status=first]").evaluate("""el => {
+                el.value = 'active'; el.dispatchEvent(new Event('change', {bubbles: true}));
+            }""")
+        page.locator("[data-qa-quest-row=first]:not(.sa-row--inactive)").wait_for()
+        page.locator("[data-qa-edit=first]").click()
+        self.assertEqual(page.locator("[data-qa-rank]").count(), 8)
+        self.assertEqual(page.locator("[data-qa-rank=rankless]").count(), 0)
+        self.assertEqual(page.locator("[data-qa-rank=knight]").get_attribute("data-state"), "1")
+        self.assertEqual(page.locator("[data-qa-rank=squire]").get_attribute("data-state"), "-1")
+        self.assertEqual(page.locator("#qaJoinedFrom").input_value(), "2026-01-01")
+        self.assertEqual(page.locator("#qaJoinedTo").input_value(), "2026-01-31")
+        for selector in ("#qaJoinedFrom", "#qaJoinedTo"):
+            field = page.locator(selector)
+            field.scroll_into_view_if_needed()
+            bounds = field.bounding_box()
+            self.assertGreaterEqual(bounds["x"], 0)
+            self.assertLessEqual(bounds["x"] + bounds["width"], 390)
+        page.locator("[data-qa-rank=squire]").click()
+        page.locator("[data-qa-rank=viscount]").click()
+        page.locator("[data-qa-rank=viscount]").click()
+        page.locator("#qaJoinedTo").fill("2026-02-01")
+        page.locator("#qaQuestForm [type=submit]").click()
+        page.locator("#qaCreateBtn").wait_for()
+        saved = [data for method, path, data in self.calls
+                 if method == "PUT" and path == "/api/admin/quests/first"][-1]
+        self.assertEqual(saved["visible_to_ranks"], ["!viscount", "knight"])
+        self.assertEqual((saved["joined_from"], saved["joined_to"]), ("2026-01-01", "2026-02-01"))
+        self.assertEqual(self.errors, [])
+
     def test_background_badge_permissions_and_maintenance(self):
         page = self.page
         self.admin_state = {"can_manage": True, "can_toggle": True, "level": 3,

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 from quests import access, announcement, db, service
+from shop.bin import _RANK_ROLE_MAP
 from shop import cycle_announcement
 
 
@@ -62,6 +63,106 @@ class QuestServiceTests(unittest.TestCase):
             players = service.admin_list_players()
         self.assertEqual(len(players), 1)
         self.assertEqual((players[0]["username"], players[0]["quest_points"], players[0]["pending"]), ("Player", 5, 1))
+
+    def test_quest_visibility_and_join_date_filters(self):
+        roles = {rank: role for role, rank in _RANK_ROLE_MAP.items()}
+        payload = {
+            "title": "Restricted", "cadence": "weekly",
+            "visible_to_ranks": ["knight", "!squire"],
+            "joined_from": "2026-01-01", "joined_to": "2026-01-31",
+        }
+        quest = service.admin_upsert_quest(payload, "Manager")["quest"]
+        qid = quest["id"]
+        service.admin_set_quest_active(qid, "active", "Manager")
+        self.assertEqual(service.admin_list_quests()[0]["visible_to_ranks"], ["knight", "!squire"])
+        self.assertEqual(service.admin_list_quests()[0]["joined_to"], "2026-01-31")
+
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_send_quest_card"):
+            for role_ids, joined, visible in (
+                ([roles["knight"]], "2026-01-01T00:00:00Z", True),
+                ([roles["knight"]], "2026-01-31T23:59:59Z", True),
+                ([roles["knight"]], "2025-12-31T23:59:59Z", False),
+                ([roles["knight"]], None, False),
+                ([roles["knight"], roles["squire"]], "2026-01-15T12:00:00Z", False),
+            ):
+                with self.subTest(roles=role_ids, joined=joined):
+                    loader = lambda joined=joined: {"alice": joined}
+                    board = service.get_player_board("123", role_ids, loader)
+                    public = service.list_public_quests("123", role_ids, loader)
+                    self.assertEqual(bool(board["quests"]), visible)
+                    self.assertEqual(bool(public), visible)
+            self.assertEqual(service.list_public_quests(), [])
+            with self.assertRaises(service.QuestError) as error:
+                service.submit_claim("123", qid, "ep_le", proof_note="proof",
+                                     user_roles=[roles["knight"]],
+                                     join_dates_loader=lambda: {"alice": "2026-02-01"})
+            self.assertEqual(error.exception.status, 404)
+
+        preserved = service.admin_upsert_quest({"title": "Restricted", "cadence": "weekly"}, "Manager", qid)["quest"]
+        self.assertEqual((preserved["visible_to_ranks"], preserved["joined_from"]),
+                         (["knight", "!squire"], "2026-01-01"))
+        cleared = service.admin_upsert_quest(
+            dict(payload, visible_to_ranks=[], joined_from=None, joined_to=None), "Manager", qid,
+        )["quest"]
+        self.assertEqual((cleared["visible_to_ranks"], cleared["joined_from"], cleared["joined_to"]), ([], None, None))
+        changes = service.admin_query_logs({"view": "changes", "action": "quest_updated"})["logs"]
+        self.assertEqual(changes[0]["details"]["changes"]["visible_to_ranks"]["after"], [])
+        self.assertEqual([item["id"] for item in service.list_public_quests()], [qid])
+        service.admin_upsert_quest(
+            dict(payload, visible_to_ranks=["!squire"], joined_from=None, joined_to=None), "Manager", qid,
+        )
+        self.assertEqual(len(service.list_public_quests("123", [roles["knight"]])), 1)
+        self.assertEqual(service.list_public_quests("123", [roles["squire"]]), [])
+        service.admin_upsert_quest(
+            dict(payload, visible_to_ranks=[], joined_from="2026-01-01", joined_to=None), "Manager", qid,
+        )
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")):
+            self.assertEqual(len(service.list_public_quests(
+                "123", [roles["squire"]], lambda: {"alice": "2025-12-31T23:30:00-01:00"},
+            )), 1)
+            self.assertEqual(service.list_public_quests(
+                "123", [], lambda: {"alice": "2026-01-01"},
+            ), [])
+        for invalid in (
+            {"visible_to_ranks": ["rankless"]},
+            {"joined_from": "2026-02-01", "joined_to": "2026-01-01"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(service.QuestError):
+                service.admin_upsert_quest(dict(payload, **invalid), "Manager", qid)
+
+    def test_visibility_filters_are_applied_by_quest_routes(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        roles = {rank: role for role, rank in _RANK_ROLE_MAP.items()}
+        qid = service.admin_upsert_quest({
+            "title": "Filtered", "cadence": "weekly", "visible_to_ranks": ["knight"],
+            "joined_from": "2026-01-01",
+        }, "Manager")["quest"]["id"]
+        service.admin_set_quest_active(qid, "active", "Manager")
+        user = {"id": "123", "roles": [roles["knight"]]}
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_send_quest_card"), \
+             patch.object(routes, "_require_quest_member", return_value=(user, None)), \
+             patch.object(routes, "_load_current_guild_join_dates", return_value={"alice": "2026-01-01"}), \
+             patch.object(routes, "_track_server"):
+            with routes.app.test_request_context("/api/quests"):
+                routes.session["user"] = user
+                self.assertEqual(len(routes.quests_list.__wrapped__().get_json()["quests"]), 1)
+            with routes.app.test_request_context("/api/quests/me"):
+                self.assertEqual(len(routes.quests_me.__wrapped__().get_json()["quests"]), 1)
+            with routes.app.test_request_context("/api/quests/filtered/claim", method="POST",
+                                                 json={"reward_choice": "ep_le", "proof_note": "proof"}):
+                self.assertTrue(routes.quest_claim_submit.__wrapped__(qid).get_json()["ok"])
+            user["roles"] = [roles["squire"]]
+            with routes.app.test_request_context("/api/quests"):
+                routes.session["user"] = user
+                self.assertEqual(routes.quests_list.__wrapped__().get_json()["quests"], [])
+            with routes.app.test_request_context("/api/quests/me"):
+                self.assertEqual(routes.quests_me.__wrapped__().get_json()["quests"], [])
+            with routes.app.test_request_context("/api/quests/filtered/claim", method="POST",
+                                                 json={"reward_choice": "ep_le", "proof_note": "proof"}):
+                self.assertEqual(routes.quest_claim_submit.__wrapped__(qid)[1], 404)
 
     def test_cycle_boundaries_and_claim_rollover(self):
         def utc(value):
@@ -405,13 +506,17 @@ class QuestServiceTests(unittest.TestCase):
         with service.db_conn(write=True) as conn:
             for column in ("progress_metric_key", "progress_target", "progress_started_at"):
                 conn.execute(f"ALTER TABLE claims DROP COLUMN {column}")
+            for column in ("visible_to_ranks", "joined_from", "joined_to"):
+                conn.execute(f"ALTER TABLE quests DROP COLUMN {column}")
             conn.execute("ALTER TABLE quest_approvals DROP COLUMN rejection_reason")
         db._init_done = False
         service.ensure_quests_db()
         with service.db_conn() as conn:
             claim_columns = {row[1] for row in conn.execute("PRAGMA table_info(claims)")}
             approval_columns = {row[1] for row in conn.execute("PRAGMA table_info(quest_approvals)")}
+            quest_columns = {row[1] for row in conn.execute("PRAGMA table_info(quests)")}
             self.assertTrue({"progress_metric_key", "progress_target", "progress_started_at"} <= claim_columns)
+            self.assertTrue({"visible_to_ranks", "joined_from", "joined_to"} <= quest_columns)
             self.assertIn("rejection_reason", approval_columns)
             self.assertEqual(conn.execute("SELECT title FROM quests").fetchone()[0], "Existing")
 
@@ -495,7 +600,7 @@ class QuestServiceTests(unittest.TestCase):
         access.update_settings(settings, "Owner")
         with patch.dict(os.environ, {"OWNER": "9"}), \
              patch.object(routes, "is_guild_member", return_value=True), \
-             patch.object(routes, "_get_player_quest_board", side_effect=lambda _: json.loads(json.dumps(board))), \
+             patch.object(routes, "_get_player_quest_board", side_effect=lambda *args: json.loads(json.dumps(board))), \
              patch.object(routes, "_require_login", return_value=(manager, None)) as login:
             with routes.app.test_request_context("/api/quests/me"):
                 response = routes.quests_me.__wrapped__().get_json()

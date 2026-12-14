@@ -6,6 +6,7 @@
 
   var activeTab = 'quests';
   var adminTabs = ['quests', 'queue', 'logs', 'users'];
+  var questRanks = ['emperor', 'archduke', 'grand duke', 'duke', 'count', 'viscount', 'knight', 'squire'];
   var state = { quests: [], metrics: [], queue: { pending_claims: [], le_tickets: [] }, players: [], logs: [] };
   var queueFilter = 'all';
   var queueSort = 'oldest';
@@ -1059,6 +1060,7 @@
       allow_ep_alternative: true, tags: [], once_only: false,
     };
     var tags = (quest.tags || []).slice();
+    var ranks = quest.visible_to_ranks || [];
     var existingTags = {};
     (state.quests || []).forEach(function (item) {
       (item.tags || []).forEach(function (tag) { existingTags[tag] = true; });
@@ -1110,6 +1112,22 @@
       numericField('Base EP', 'base_ep', quest.base_ep, 6) + numericField('LE', 'le_amount', quest.le_amount, 6) +
       numericField('Quest points', 'quest_points', quest.quest_points, 4) + '</div>' +
       toggle('allow_ep_alternative', 'Allow all-EP option', quest.allow_ep_alternative !== false) + '</div>' +
+      '<div class="ie-section"><div class="ie-section-title">Visibility</div>' +
+      '<div class="ie-field ie-field--full"><label class="ie-label">Visible to ranks</label>' +
+      '<div class="ie-rank-chips">' + questRanks.map(function (rank) {
+        var status = ranks.indexOf('!' + rank) !== -1 ? -1 : ranks.indexOf(rank) !== -1 ? 1 : 0;
+        var label = rank.split(' ').map(function (word) { return word[0].toUpperCase() + word.slice(1); }).join(' ');
+        return '<button type="button" class="ie-rank-chip" data-qa-rank="' + esc(rank) +
+          '" data-state="' + status + '">' + esc(label) + '</button>';
+      }).join('') + '</div><div class="ie-hint ie-rank-legend">' +
+      '<span class="ie-rl-dot" style="background:var(--border)"></span>Neutral (no filter) &ensp;' +
+      '<span class="ie-rl-dot" style="background:var(--gold)"></span>Include &ensp;' +
+      '<span class="ie-rl-dot" style="background:var(--danger)"></span>Exclude &ensp;- click to cycle</div></div>' +
+      '<div class="ie-row"><div class="ie-field"><label class="ie-label" for="qaJoinedFrom">Joined from (UTC)</label>' +
+      '<input id="qaJoinedFrom" name="joined_from" class="ie-input" type="date" value="' + esc(quest.joined_from || '') + '"></div>' +
+      '<div class="ie-field"><label class="ie-label" for="qaJoinedTo">Joined to (UTC)</label>' +
+      '<input id="qaJoinedTo" name="joined_to" class="ie-input" type="date" value="' + esc(quest.joined_to || '') + '"></div></div>' +
+      '<div class="ie-hint">Dates are inclusive. Leave blank for no restriction. If set, members need a linked account and a known guild join date.</div></div>' +
       '<div class="ie-section"><div class="ie-section-title">Quest Board Preview</div>' +
       '<canvas class="quest-card-image qa-art-preview" data-quest-art="preview" role="img" aria-label="Quest board preview"></canvas>' +
       (editing ? '</div><div class="ie-section"><button type="button" class="sa-action-btn" data-qa-override="' +
@@ -1118,6 +1136,12 @@
       '<button type="submit" class="shop-modal-btn shop-modal-btn--confirm">Save quest</button></div></form>'
     );
     var formElement = document.getElementById('qaQuestForm');
+    formElement.querySelectorAll('[data-qa-rank]').forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        var status = Number(chip.dataset.state);
+        chip.dataset.state = status === 0 ? 1 : status === 1 ? -1 : 0;
+      });
+    });
     var override = formElement.querySelector('[data-qa-override]');
     if (override) override.addEventListener('click', function () { openOverrideEditor(quest); });
     var tagContainer = document.getElementById('qaTagContainer');
@@ -1193,6 +1217,12 @@
         description: form.get('description'),
         cadence: form.get('cadence'),
         tags: tags,
+        visible_to_ranks: Array.from(formElement.querySelectorAll('[data-qa-rank]')).reduce(function (selected, chip) {
+          if (chip.dataset.state !== '0') selected.push((chip.dataset.state === '-1' ? '!' : '') + chip.dataset.qaRank);
+          return selected;
+        }, []),
+        joined_from: form.get('joined_from') || null,
+        joined_to: form.get('joined_to') || null,
         metric_key: form.get('metric_key'),
         metric_target: form.get('metric_target'),
         starts_at: form.get('cadence') === 'static' ? localToIso(form.get('starts_at')) : null,

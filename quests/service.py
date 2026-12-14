@@ -8,6 +8,7 @@ import re
 import sqlite3
 import uuid as _uuid_mod
 from contextlib import closing
+from datetime import date as _date
 from datetime import datetime as _dt
 from datetime import timedelta as _td
 from datetime import timezone as _tz
@@ -30,7 +31,9 @@ from shop.admin import (
     admin_adjust_ep,
 )
 from shop.auction import _dm_card_in_background
+from shop.bin import build_user_tags
 from shop.ep_balance import resolve_uuid_for_user
+from shop.items import _GUILD_RANKS, _is_visible
 
 _ISO = lambda: _dt.now(_tz.utc).isoformat()
 _HR_RANKS = {"strategist", "chief", "owner"}
@@ -145,6 +148,66 @@ def _dump_tags(tags) -> str:
     return json.dumps(_loads_tags(tags), ensure_ascii=False)
 
 
+def _visibility_settings(payload: dict, existing: dict | None) -> tuple[str | None, str | None, str | None]:
+    existing = existing or {}
+    ranks = payload.get("visible_to_ranks", _loads_tags(existing.get("visible_to_ranks")))
+    if ranks is None:
+        ranks = []
+    if not isinstance(ranks, list):
+        raise QuestError("visible_to_ranks must be a list")
+    normalised = []
+    for rank in ranks:
+        if not isinstance(rank, str):
+            raise QuestError("Invalid quest rank")
+        rank = rank.strip().lower()
+        if rank.lstrip("!") not in _GUILD_RANKS or rank.startswith("!!"):
+            raise QuestError("Invalid quest rank")
+        if rank not in normalised:
+            normalised.append(rank)
+    dates = []
+    for field in ("joined_from", "joined_to"):
+        value = payload.get(field, existing.get(field))
+        if value in (None, ""):
+            dates.append(None)
+            continue
+        try:
+            if not isinstance(value, str) or _date.fromisoformat(value).isoformat() != value:
+                raise ValueError
+        except ValueError:
+            raise QuestError(f"{field} must be a date in YYYY-MM-DD format")
+        dates.append(value)
+    if all(dates) and dates[0] > dates[1]:
+        raise QuestError("joined_to must not be before joined_from")
+    return json.dumps(normalised) if normalised else None, *dates
+
+
+def _eligibility_context(quests, user_roles, mc_uuid, mc_username, join_dates_loader):
+    tags = build_user_tags(user_roles)
+    joined = None
+    if tags and mc_uuid and mc_username and join_dates_loader and any(
+        quest.get("joined_from") or quest.get("joined_to") for quest in quests
+    ):
+        dates = join_dates_loader()
+        joined = _parse_iso(dates.get(mc_username.strip().lower()))
+        if joined:
+            joined = joined.astimezone(_tz.utc).date().isoformat()
+    return tags, joined
+
+
+def _quest_visible(quest, tags, joined):
+    ranks = _loads_tags(quest.get("visible_to_ranks"))
+    joined_from, joined_to = quest.get("joined_from"), quest.get("joined_to")
+    if (ranks or joined_from or joined_to) and not tags:
+        return False
+    if ranks and not _is_visible({"visible_to_ranks": ranks}, tags):
+        return False
+    if (joined_from or joined_to) and (
+        not joined or (joined_from and joined < joined_from) or (joined_to and joined > joined_to)
+    ):
+        return False
+    return True
+
+
 def _log(conn: sqlite3.Connection, actor: str, action: str, target_id: str | None, details: dict | None = None):
     details = dict(details or {})
     if action.startswith(("claim_", "le_")):
@@ -198,6 +261,9 @@ def _quest_public(q: dict, *, now: _dt | None = None) -> dict:
         "description": q.get("description") or "",
         "cadence": q["cadence"],
         "tags": _loads_tags(q.get("tags")),
+        "visible_to_ranks": _loads_tags(q.get("visible_to_ranks")),
+        "joined_from": q.get("joined_from"),
+        "joined_to": q.get("joined_to"),
         "verification": q["verification"],
         "metric_key": q.get("metric_key"),
         "metric_label": (_METRIC_COLUMNS.get(q.get("metric_key") or "") or (None, None))[1],
@@ -232,11 +298,15 @@ def _list_quest_rows(conn, *, include_inactive: bool = False) -> list[dict]:
     return [row_to_dict(r) for r in rows]
 
 
-def list_public_quests() -> list[dict]:
+def list_public_quests(discord_id: str = "", user_roles=None, join_dates_loader=None) -> list[dict]:
     with db_conn() as conn:
         rows = _list_quest_rows(conn, include_inactive=False)
+    mc_uuid, mc_username = (None, None)
+    if discord_id and any(q.get("joined_from") or q.get("joined_to") for q in rows):
+        mc_uuid, mc_username = resolve_uuid_for_user(discord_id)
+    tags, joined = _eligibility_context(rows, user_roles, mc_uuid, mc_username, join_dates_loader)
     now = _dt.now(_tz.utc)
-    return [_quest_public(q, now=now) for q in rows]
+    return [_quest_public(q, now=now) for q in rows if _quest_visible(q, tags, joined)]
 
 
 def _snapshot_files() -> list[Path]:
@@ -754,11 +824,12 @@ def _return_claim_to_queue(claim_id: str, actor: str, error: Exception) -> None:
         _log(conn, actor, "claim_reward_failed", claim_id, {"error": str(error)[:500]})
 
 
-def get_player_board(discord_id: str) -> dict:
+def get_player_board(discord_id: str, user_roles=None, join_dates_loader=None) -> dict:
     mc_uuid, mc_username = resolve_uuid_for_user(discord_id)
     with db_conn() as conn:
         quests = _list_quest_rows(conn, include_inactive=False)
         claims = _claims_for_user(conn, discord_id) if discord_id else []
+    tags, joined = _eligibility_context(quests, user_roles, mc_uuid, mc_username, join_dates_loader)
     now = _dt.now(_tz.utc)
     by_quest: dict[str, list] = {}
     for c in claims:
@@ -766,6 +837,8 @@ def get_player_board(discord_id: str) -> dict:
 
     out = []
     for q in quests:
+        if not _quest_visible(q, tags, joined):
+            continue
         q = _effective_quest(q, now)
         pub = _quest_public(q, now=now)
         q_claims = by_quest.get(q["id"], [])
@@ -844,6 +917,9 @@ def submit_claim(
     reward_choice: str,
     proof_url: str | None = None,
     proof_note: str | None = None,
+    *,
+    user_roles=None,
+    join_dates_loader=None,
 ) -> dict:
     reward_choice = (reward_choice or "").strip().lower()
     if reward_choice not in ("ep_le", "all_ep"):
@@ -852,12 +928,23 @@ def submit_claim(
     if not mc_uuid:
         raise QuestError("No linked Minecraft account", 400)
 
+    with db_conn() as conn:
+        qrow = conn.execute("SELECT * FROM quests WHERE id = ?", (quest_id,)).fetchone()
+        if not qrow:
+            raise QuestError("Quest not found", 404)
+        eligibility_quest = row_to_dict(qrow)
+    tags, joined = _eligibility_context(
+        [eligibility_quest], user_roles, mc_uuid, mc_username, join_dates_loader,
+    )
+
     with db_conn(write=True) as conn:
         qrow = conn.execute("SELECT * FROM quests WHERE id = ?", (quest_id,)).fetchone()
         if not qrow:
             raise QuestError("Quest not found", 404)
         now_dt = _dt.now(_tz.utc)
         quest = _effective_quest(row_to_dict(qrow), now_dt)
+        if not _quest_visible(quest, tags, joined):
+            raise QuestError("Quest not found", 404)
         pub = _quest_public(quest, now=now_dt)
         existing = _claims_for_user(conn, discord_id, quest_id)
         if _active_claim(existing, quest):
@@ -1070,6 +1157,7 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
             existing = conn.execute("SELECT * FROM quests WHERE id = ?", (quest_id,)).fetchone()
             if not existing:
                 raise QuestError("Quest not found", 404)
+            visible_to_ranks, joined_from, joined_to = _visibility_settings(payload, dict(existing))
             if cadence != "static" and existing["cadence"] == cadence and payload.get("clear_legacy_schedule") not in (True, 1, "1", "true"):
                 starts_at = existing["starts_at"]
                 ends_at = existing["ends_at"]
@@ -1082,7 +1170,8 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
                     title=?, description=?, cadence=?, tags=?, verification=?,
                     metric_key=?, metric_target=?, starts_at=?, ends_at=?, once_only=?,
                     base_ep=?, le_amount=?, ep_per_le=?, quest_points=?, allow_ep_alternative=?,
-                    image_url=?, status=?, sort_order=?, updated_by=?, updated_at=?
+                    image_url=?, status=?, sort_order=?, updated_by=?, updated_at=?,
+                    visible_to_ranks=?, joined_from=?, joined_to=?
                 WHERE id=?
                 """,
                 (
@@ -1106,6 +1195,9 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
                     sort_order,
                     actor,
                     now,
+                    visible_to_ranks,
+                    joined_from,
+                    joined_to,
                     qid,
                 ),
             )
@@ -1113,9 +1205,10 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
             fields = (
                 "title", "description", "cadence", "tags", "verification", "metric_key", "metric_target",
                 "starts_at", "ends_at", "once_only", "base_ep", "le_amount", "quest_points", "allow_ep_alternative",
+                "visible_to_ranks", "joined_from", "joined_to",
             )
             def audit_value(key, value):
-                if key == "tags":
+                if key in ("tags", "visible_to_ranks"):
                     return _loads_tags(value)
                 if key in ("once_only", "allow_ep_alternative"):
                     return bool(value)
@@ -1129,6 +1222,7 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
                 "title": title, "changes": changes or "No quest fields changed",
             })
         else:
+            visible_to_ranks, joined_from, joined_to = _visibility_settings(payload, None)
             qid = _slugify(title)
             n = 1
             base = qid
@@ -1142,8 +1236,8 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
                     id, title, description, cadence, tags, verification, metric_key, metric_target,
                     starts_at, ends_at, once_only, base_ep, le_amount, ep_per_le, quest_points,
                     allow_ep_alternative, image_url, status, sort_order, created_by, updated_by,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, updated_at, visible_to_ranks, joined_from, joined_to
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     qid,
@@ -1169,6 +1263,9 @@ def admin_upsert_quest(payload: dict, actor: str, quest_id: str | None = None) -
                     actor,
                     now,
                     now,
+                    visible_to_ranks,
+                    joined_from,
+                    joined_to,
                 ),
             )
             _log(conn, actor, "quest_created", qid, {"title": title, "status": status})

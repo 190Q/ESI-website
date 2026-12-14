@@ -2811,7 +2811,10 @@ def quests_list():
     if viewer and not _is_owner_user(viewer) and _quest_access.get_access(viewer.get("id", ""))["board_banned"]:
         return jsonify({"error": "You have been banned from the quest board"}), 403
     settings = _quest_effective_maintenance(_quest_access.get_settings(), viewer, "board")
-    return jsonify({"quests": _list_public_quests() if settings["board_visible"] and settings["show_quests"] else [],
+    viewer = viewer or {}
+    return jsonify({"quests": _list_public_quests(
+                        viewer.get("id", ""), viewer.get("roles") or [], _load_current_guild_join_dates,
+                    ) if settings["board_visible"] and settings["show_quests"] else [],
                     "metrics": _quest_metric_options()})
 
 
@@ -2824,7 +2827,9 @@ def quests_me():
         return err
     settings = _quest_access.get_settings()
     effective = _quest_effective_maintenance(settings, user, "board")
-    board = _get_player_quest_board(user.get("id", ""))
+    board = _get_player_quest_board(
+        user.get("id", ""), user.get("roles") or [], _load_current_guild_join_dates,
+    )
     if not effective["show_quests"]:
         board["quests"] = []
     if not effective["show_claims"]:
@@ -2872,6 +2877,8 @@ def quest_claim_submit(quest_id: str):
             body.get("reward_choice"),
             body.get("proof_url"),
             body.get("proof_note"),
+            user_roles=user.get("roles") or [],
+            join_dates_loader=_load_current_guild_join_dates,
         )
         _track_server("quest", {"action": "claim", "quest": quest_id}, user_id=user.get("id", ""))
         return jsonify(result)
