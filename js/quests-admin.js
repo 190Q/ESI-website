@@ -529,15 +529,15 @@
     var imageProof = (localProof && /\.(png|jpe?g|gif|webp|avif)$/i.test(proofUrl)) || discordImage;
     var pdfProof = localProof && /\.pdf$/i.test(proofUrl);
     if (imageProof || pdfProof) {
-      links.push('<div class="qa-proof-media"><strong>Submitted proof</strong>' +
+      links.push('<div class="qa-proof-media"><div><strong>Submitted proof</strong></div>' +
         (imageProof
           ? '<button type="button" class="qa-proof-image-button" data-qa-proof-image="' + esc(proofUrl) +
             '" aria-label="Enlarge proof image for ' + esc(claim.username || 'this claim') + '">' +
             '<img src="' + esc(proofUrl) + '" alt="Submitted quest proof" loading="lazy" referrerpolicy="no-referrer"></button>' +
             '<span class="qa-proof-image-hint">Select the image to enlarge it.</span>' +
-            '<span class="qa-proof-image-error" hidden>Proof image could not be loaded; the file may be missing.</span>'
+            '<span class="qa-proof-image-error" hidden>Could not load the image. The file may be missing.</span>'
           : '<iframe class="qa-proof-pdf" data-qa-proof-pdf src="' + esc(proofUrl) + '" title="Submitted quest proof PDF" loading="lazy"></iframe>' +
-            '<span class="qa-proof-pdf-error" hidden>Proof PDF could not be loaded; the file may be missing.</span>') +
+            '<span class="qa-proof-pdf-error" hidden>Could not load the PDF. The file may be missing.</span>') +
         '<a href="' + esc(proofUrl) + '" target="_blank" rel="noopener noreferrer">Open proof</a></div>');
     } else if (/^https?:\/\//i.test(proofUrl) || localProof) {
       if (/^https?:\/\//i.test(proofUrl)) {
@@ -632,7 +632,7 @@
           ' | Previous: ' + esc(permissionName(entry.previous_level)) + '</div>' :
           isClaim ? '<div class="sa-q-note">' + window.QuestArt.rewardText(entry, entry.reward_choice) + '</div>' +
           proofHtml(entry) : '<div class="sa-q-metrics"><div class="sa-q-metric"><span class="sa-q-metric-label">Reward</span>' +
-          '<span class="sa-q-metric-value">' + window.QuestArt.rewardText(entry) + '</span></div></div>' + proofHtml(entry)) +
+          '<span class="sa-q-metric-value">' + window.QuestArt.rewardText(entry) + '</span></div></div>') +
           '<div class="sa-q-actions">' + (isPermission
             ? '<button class="sa-q-btn sa-q-btn--primary" data-qa-permission-decision="approve" data-id="' + esc(entry.id) + '">Approve</button>' +
               '<button class="sa-q-btn sa-q-btn--reject" data-qa-permission-decision="reject" data-id="' + esc(entry.id) + '">Deny</button>'

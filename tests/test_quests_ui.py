@@ -238,9 +238,15 @@ class QuestBrowserTests(unittest.TestCase):
         self.admin_state = {"can_manage": True, "can_toggle": True, "level": 3,
                             "settings": {"enabled": True}, "effective_admin_settings": {}}
         self.queue = {
-            "pending_claims": [{"id": "claim", "username": "Alice", "quest_title": "Manual",
-                                "proof_note": "Evidence <safe>", "reward_error": "Reward failed"}],
-            "le_tickets": [{"id": "ticket", "claim_id": "tracked-claim", "username": "Bob", "quest_title": "Tracked",
+            "pending_claims": [
+                {"id": "claim", "username": "Alice", "quest_title": "Manual",
+                 "proof_note": "Evidence <safe>", "reward_error": "Reward failed"},
+                {"id": "tracked-claim", "username": "Bob", "quest_title": "Tracked",
+                 "progress_metric_key": "wars", "progress_metric_label": "Wars",
+                 "progress_start": 10, "progress_end": 14, "progress_delta": 4,
+                 "progress_target": 3, "progress_started_at": datetime.now(timezone.utc).isoformat()},
+            ],
+            "le_tickets": [{"id": "ticket", "claim_id": "tracked-paid", "username": "Bob", "quest_title": "Tracked",
                             "le_amount": 4, "progress_metric_key": "wars", "progress_metric_label": "Wars",
                             "progress_start": 10, "progress_end": 14, "progress_delta": 4,
                             "progress_target": 3, "progress_started_at": datetime.now(timezone.utc).isoformat()}],
@@ -250,11 +256,14 @@ class QuestBrowserTests(unittest.TestCase):
         page.evaluate("window.questsAdminOnLogin()")
         page.locator("#qaMaintenance").wait_for()
         page.locator("[data-qa-tab=queue]").click()
-        page.wait_for_function("document.querySelectorAll('.sa-q-card').length === 3")
+        page.wait_for_function("document.querySelectorAll('.sa-q-card').length === 4")
         manual = page.locator(".sa-q-card").filter(has_text="Manual")
-        tracked = page.locator(".sa-q-card").filter(has_text="Tracked")
+        tracked = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="tracked-claim"]'))
+        payout = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-paid="ticket"]'))
         self.assertIn("Evidence <safe>", manual.inner_text())
         self.assertEqual(manual.locator("safe").count(), 0)
+        self.assertEqual(payout.locator(".qa-proof").count(), 0)
+        self.assertIn("4 LE", payout.inner_text())
         self.assertIn("Wars", tracked.inner_text())
         self.assertIn("4 / 3 (from 10 to 14)", tracked.inner_text())
         link = tracked.locator(".qa-proof a")
@@ -365,12 +374,16 @@ class QuestBrowserTests(unittest.TestCase):
                  "proof_url": "https://cdn.discordapp.com/attachments/proof.png?token=signed"},
                 {"id": "text-claim", "username": "Frank", "quest_title": "Unsupported",
                  "proof_url": "/uploads/0123456789abcdef_proof.txt"},
+                {"id": "pdf-claim", "username": "David", "quest_title": "PDF",
+                 "proof_url": "/uploads/0123456789abcdef_proof.pdf"},
+                {"id": "missing-pdf-claim", "username": "Grace", "quest_title": "Missing PDF",
+                 "proof_url": "/uploads/0123456789abcdef_missing.pdf"},
             ],
             "le_tickets": [
-                {"id": "ticket", "claim_id": "pdf-claim", "username": "David", "quest_title": "PDF",
-                 "proof_url": "/uploads/0123456789abcdef_proof.pdf"},
-                {"id": "missing-pdf", "claim_id": "missing-pdf-claim", "username": "Grace",
-                 "quest_title": "Missing PDF", "proof_url": "/uploads/0123456789abcdef_missing.pdf"},
+                {"id": "ticket", "claim_id": "paid-claim", "username": "Alice", "quest_title": "Image payout",
+                 "le_amount": 4, "proof_url": "/uploads/0123456789abcdef_missing.png",
+                 "proof_note": "Evidence should not appear"},
+                {"id": "no-proof", "username": "Bob", "quest_title": "Payout without evidence", "le_amount": 4},
             ],
         }
         page = self.page
@@ -407,20 +420,29 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertTrue(any(path == "/api/admin/quests/claims/image-claim/review" and
                             data == {"action": "approve"} for _, path, data in self.calls))
 
-        pdf = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-paid="ticket"]'))
+        pdf = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="pdf-claim"]'))
         self.assertEqual(pdf.locator("iframe").get_attribute("src"),
                          "/uploads/0123456789abcdef_proof.pdf")
         self.assertEqual(pdf.get_by_text("Open proof").get_attribute("href"),
                          "/uploads/0123456789abcdef_proof.pdf")
-        self.assertTrue(pdf.locator("[data-qa-paid]").is_visible())
+        self.assertTrue(pdf.locator("[data-qa-approve]").is_visible())
         missing = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="missing"]'))
         missing.locator(".qa-proof-image-error").wait_for(state="visible")
-        self.assertIn("file may be missing", missing.locator(".qa-proof-image-error").inner_text())
+        self.assertEqual(missing.locator(".qa-proof-image-error").inner_text(),
+                         "Could not load the image. The file may be missing.")
+        self.assertIn("Submitted proof\nCould not load the image.", missing.locator(".qa-proof-media").inner_text())
         self.assertTrue(missing.get_by_text("Open proof").is_hidden())
-        missing_pdf = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-paid="missing-pdf"]'))
+        missing_pdf = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="missing-pdf-claim"]'))
         missing_pdf.locator(".qa-proof-pdf-error").wait_for(state="visible")
+        self.assertEqual(missing_pdf.locator(".qa-proof-pdf-error").inner_text(),
+                         "Could not load the PDF. The file may be missing.")
         self.assertTrue(missing_pdf.locator("iframe").is_hidden())
         self.assertTrue(missing_pdf.get_by_text("Open proof").is_hidden())
+        for ticket_id in ("ticket", "no-proof"):
+            payout = page.locator(".sa-q-card").filter(has=page.locator(f'[data-qa-paid="{ticket_id}"]'))
+            self.assertEqual(payout.locator(".qa-proof").count(), 0)
+            self.assertNotIn("proof", payout.inner_text().lower())
+            self.assertIn("4 LE", payout.inner_text())
         unsupported = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="text-claim"]'))
         self.assertIn("This proof file type cannot be displayed.", unsupported.inner_text())
         self.assertEqual(unsupported.locator(".qa-proof a").count(), 0)
