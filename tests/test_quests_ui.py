@@ -522,6 +522,24 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertEqual(modal.locator("proof").count(), 0)
         self.assertEqual(self.errors, [])
 
+    def test_tracked_claim_explains_staff_review(self):
+        self.quest.update(verification="tracked", metric_key="wars", metric_label="Wars", metric_target=3,
+                          progress={"available": True, "complete": True, "current": 4, "target": 3, "ratio": 1},
+                          can_claim=True)
+        self.page.evaluate("""() => {
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        self.page.add_script_tag(path=ROOT / "js" / "quests.js")
+        self.page.locator("[data-quest-view=first]").click()
+        self.assertIn("Submit your claim for staff review", self.page.locator(".quest-art-modal").inner_text())
+        self.page.locator("#questDetailsClaim").click()
+        self.assertIn("submitted for staff review", self.page.locator("#questClaimForm").inner_text())
+        self.assertNotIn("rewarded immediately", self.page.locator("#questClaimForm").inner_text())
+        self.assertEqual(self.errors, [])
+
     def test_editor_queue_players_and_override(self):
         page = self.page
         self.assertEqual(page.locator("#qaTabs .shop-tab").all_text_contents(), ["Quests", "Queue2", "Logs", "Users"])

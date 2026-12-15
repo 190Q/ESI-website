@@ -317,6 +317,84 @@ class QuestServiceTests(unittest.TestCase):
         self.assertEqual(service.admin_query_logs({"view": "activity"})["total"], 0)
         self.assertEqual(service.admin_query_logs({"view": "changes", "target": "Third"})["total"], 2)
 
+    def test_tracked_claim_requires_staff_review_before_rewards(self):
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        from config import _ROLE_QUEST_MASTER
+
+        quest = service.admin_upsert_quest({
+            "title": "Tracked", "cadence": "weekly", "metric_key": "wars", "metric_target": 3,
+        }, "Manager")["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        progress = {"complete": True, "start": 10, "end": 14, "current": 4, "target": 3}
+        user = {"id": "123", "username": "Alice", "roles": []}
+        with patch.dict(os.environ, {"OWNER": "owner"}), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_progress_for_quest", return_value=progress) as tracking, \
+             patch.object(service, "_player_rank", return_value="recruit"), \
+             patch.object(service, "admin_adjust_ep", return_value={}) as adjust, \
+             patch.object(service, "_award_quest_points", return_value={}) as points, \
+             patch.object(service, "_send_quest_card"), \
+             patch.object(routes, "_require_login", return_value=(user, None)) as login:
+            tracking.return_value = dict(progress, complete=False)
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quest["id"], "ep_le")
+            tracking.return_value = progress
+            claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
+            self.assertEqual(claim["status"], "pending")
+            self.assertEqual(service.admin_list_queue()["pending_claims"][0]["progress_delta"], 4)
+            self.assertEqual(service.admin_list_queue()["le_tickets"], [])
+            adjust.assert_not_called()
+            points.assert_not_called()
+            with routes.app.test_request_context("/", method="POST", json={"action": "approve"}):
+                self.assertEqual(routes.admin_quests_review_claim.__wrapped__(claim["id"])[1], 403)
+                login.return_value = ({"id": "456", "username": "Quest Master", "roles": [_ROLE_QUEST_MASTER]}, None)
+                self.assertEqual(routes.admin_quests_review_claim.__wrapped__(claim["id"])[1], 403)
+                access.resolve_approval(access.pending_approvals()[0]["id"], True, "Owner")
+                reviewed = routes.admin_quests_review_claim.__wrapped__(claim["id"]).get_json()["claim"]
+            self.assertEqual((reviewed["status"], reviewed["reviewed_by"]), ("rewarded", "Quest Master"))
+            self.assertTrue(adjust.called)
+            self.assertTrue(points.called)
+            self.assertEqual(len(service.admin_list_queue()["le_tickets"]), 1)
+            logs = service.admin_query_logs({"view": "activity"})["logs"]
+            approved = next(entry for entry in logs if entry["action"] == "claim_approved")
+            rewarded = next(entry for entry in logs if entry["action"] == "claim_rewarded")
+            self.assertEqual((approved["actor"], rewarded["actor"]), ("Quest Master", "Quest Master"))
+            self.assertNotIn("review", rewarded["display_details"])
+
+    def test_historical_automatic_reward_logs_explain_no_staff_review(self):
+        quest = service.admin_upsert_quest({
+            "title": "Tracked", "cadence": "weekly", "metric_key": "wars", "metric_target": 3,
+        }, "Manager")["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        progress = {"complete": True, "start": 10, "end": 14, "current": 4, "target": 3}
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_progress_for_quest", return_value=progress), \
+             patch.object(service, "_player_rank", return_value="recruit"), \
+             patch.object(service, "admin_adjust_ep", return_value={}), \
+             patch.object(service, "_award_quest_points", return_value={}), \
+             patch.object(service, "_send_quest_card"):
+            claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
+            with service.db_conn(write=True) as conn:
+                conn.execute("UPDATE claims SET status = 'rewarding' WHERE id = ?", (claim["id"],))
+                conn.execute("UPDATE quest_logs SET details = ? WHERE target_id = ? AND action = 'claim_submitted'",
+                             (json.dumps({"status": "rewarding"}), claim["id"]))
+            rewards = service._grant_rewards(claim, actor="Alice")
+            service._mark_claim_rewarded(claim["id"], "Alice", rewards)
+            retried = service.submit_claim("456", quest["id"], "ep_le")["claim"]
+            with service.db_conn(write=True) as conn:
+                conn.execute("UPDATE quest_logs SET details = ? WHERE target_id = ? AND action = 'claim_submitted'",
+                             (json.dumps({"status": "rewarding"}), retried["id"]))
+            service.admin_review_claim(retried["id"], "approve", "Manager")
+
+        logs = service.admin_query_logs({"view": "activity", "actor": "Alice"})["logs"]
+        for action in ("claim_rewarded", "le_ticket_created"):
+            entry = next(item for item in logs if item["action"] == action)
+            self.assertEqual(entry["display_details"]["review"], "Automatically rewarded without staff review")
+        reviewed_logs = service.admin_query_logs({"view": "activity", "actor": "Manager"})["logs"]
+        for entry in reviewed_logs:
+            self.assertNotIn("review", entry["display_details"])
+
     def test_log_names_details_and_historical_entries(self):
         quest = service.admin_upsert_quest({"title": "Dragon hunt", "cadence": "weekly"}, "Manager")["quest"]
         service.admin_set_quest_active(quest["id"], "active", "Manager")
@@ -563,6 +641,7 @@ class QuestServiceTests(unittest.TestCase):
              patch.object(service, "_send_quest_card"):
             tracked_claim = service.submit_claim("123", tracked["id"], "ep_le")["claim"]
             manual_claim = service.submit_claim("123", manual["id"], "ep_le", proof_note="Manual evidence")["claim"]
+            service.admin_review_claim(tracked_claim["id"], "approve", "Manager")
             service.admin_review_claim(manual_claim["id"], "approve", "Manager")
 
         service.admin_upsert_quest(
@@ -753,8 +832,9 @@ class QuestServiceTests(unittest.TestCase):
              patch.object(service, "_progress_for_quest", return_value=progress), \
              patch.object(service, "_grant_rewards", side_effect=RuntimeError("Unable to reward")), \
              patch.object(service, "_send_quest_card") as notify:
+            claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
             with self.assertRaises(service.QuestError):
-                service.submit_claim("123", quest["id"], "ep_le")
+                service.admin_review_claim(claim["id"], "approve", "Manager")
             claim = service.admin_list_queue()["pending_claims"][0]
             self.assertEqual(claim["progress_started_at"], progress["tracking_since"])
             with self.assertRaises(service.QuestError):

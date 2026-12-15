@@ -308,7 +308,7 @@
     var repeat = quest.once_only ? 'Can only be completed once.' :
       quest.cadence === 'static' ? 'Can be completed once per availability window.' : 'Can be completed once per cycle.';
     var verification = quest.verification === 'tracked'
-      ? 'Progress is tracked automatically. Claim the reward after reaching the target.'
+      ? 'Progress is tracked automatically. Submit your claim for staff review after reaching the target.'
       : 'Submit a proof link, an image or PDF, or a note for staff to review.';
     var target = !quest.progress && quest.verification === 'tracked' && Number(quest.metric_target) > 0
       ? '<p class="quest-detail-note">Target: ' + Number(quest.metric_target).toLocaleString('en-GB') + ' ' +
@@ -407,7 +407,7 @@
               '<span id="questProofFileName" aria-live="polite">No file selected</span></div>' +
               '<small>Paste an image or choose an image or PDF, up to 5 MB. For video, use a link.</small></div>' +
               '<label class="quest-form-label">Notes<textarea id="questProofNote" rows="4" placeholder="Explain how you completed the quest."></textarea></label>'
-            : '<p class="quest-modal-note">Your tracked progress has been verified and will be rewarded immediately.</p>') +
+            : '<p class="quest-modal-note">Your tracked progress will be submitted for staff review.</p>') +
           '<div class="quest-modal-actions"><button type="button" class="quest-btn" id="questClaimCancel">Cancel</button>' +
           '<button class="quest-btn quest-btn--primary" type="submit">Submit claim</button></div>' +
         '</form>' +

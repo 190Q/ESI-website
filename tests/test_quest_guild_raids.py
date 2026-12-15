@@ -88,7 +88,7 @@ class GuildRaidQuestTests(unittest.TestCase):
         self.assertEqual(ordinary["current"], 1)
         self.assertFalse(ordinary["complete"])
 
-    def test_creation_editing_and_automatic_claim(self):
+    def test_creation_editing_and_tracked_claim(self):
         self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, wtp=4)
         self.snapshot("2026-12-07T14:05:00", 23, 2, 3, 10, 5, wtp=7)
         payload = {
@@ -98,6 +98,7 @@ class GuildRaidQuestTests(unittest.TestCase):
         with patch.object(service, "_ISO", return_value=START.isoformat()), \
              patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")), \
              patch.object(service, "_grant_rewards", return_value={}), \
+             patch.object(service, "_send_quest_card"), \
              patch.object(service, "_send_reward_notifications"):
             quest = service.admin_upsert_quest(payload, "Manager")["quest"]
             self.assertEqual((quest["verification"], quest["metric_label"]), ("tracked", "Guild raids: WTP"))
@@ -110,8 +111,9 @@ class GuildRaidQuestTests(unittest.TestCase):
             self.assertEqual((edited["metric_key"], edited["metric_target"]), ("guild_raids_wtp", 3))
             self.assertTrue(service.get_player_board("123")["quests"][0]["can_claim"])
             claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
-            self.assertEqual((claim["status"], claim["progress_start"], claim["progress_end"]), ("rewarded", 4, 7))
+            self.assertEqual((claim["status"], claim["progress_start"], claim["progress_end"]), ("pending", 4, 7))
             self.assertEqual(claim["progress_delta"], 3)
+            self.assertEqual(service.admin_review_claim(claim["id"], "approve", "Manager")["claim"]["status"], "rewarded")
 
     def test_wtp_legacy_baseline_starts_at_first_valid_new_snapshot(self):
         self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, legacy=True)

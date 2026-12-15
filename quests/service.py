@@ -973,7 +973,6 @@ def submit_claim(
         converted = le_amount * ep_per_le
         claim_id = str(_uuid_mod.uuid4())
         now = now_dt.isoformat()
-        status = "pending" if quest["verification"] == "proof" else "rewarding"
         claim = {
             "id": claim_id,
             "quest_id": quest_id,
@@ -981,7 +980,7 @@ def submit_claim(
             "uuid": mc_uuid,
             "username": mc_username or "",
             "reward_choice": reward_choice,
-            "status": status,
+            "status": "pending",
             "proof_url": (proof_url or "").strip() or None,
             "proof_note": (proof_note or "").strip()[:500] or None,
             "progress_start": (progress or {}).get("start"),
@@ -1030,33 +1029,20 @@ def submit_claim(
         _log(conn, mc_username or discord_id, "claim_submitted", claim_id, {
             "quest_id": quest_id,
             "reward_choice": reward_choice,
-            "status": status,
+            "status": "pending",
         })
 
-    if status == "rewarding":
-        try:
-            rewards = _grant_rewards(claim, actor=mc_username or discord_id)
-            if _mark_claim_rewarded(claim_id, mc_username or discord_id, rewards):
-                _send_reward_notifications(claim, rewards)
-            claim["status"] = "rewarded"
-            claim["rewarded_at"] = _ISO()
-        except Exception as exc:
-            _return_claim_to_queue(claim_id, "system", exc)
-            if isinstance(exc, QuestError):
-                raise
-            raise QuestError("Unable to grant quest rewards", 500) from exc
-    else:
-        _send_quest_card(
-            discord_id,
-            "quest_claim_submitted",
-            claim.get("quest_title") or "Quest",
-            0,
-            fields=[
-                ("QUEST", (claim.get("quest_title") or "")[:40]),
-                ("STATUS", "Pending review"),
-            ],
-            fallback_text=f"Quest proof submitted for '{claim.get('quest_title')}'.",
-        )
+    _send_quest_card(
+        discord_id,
+        "quest_claim_submitted",
+        claim.get("quest_title") or "Quest",
+        0,
+        fields=[
+            ("QUEST", (claim.get("quest_title") or "")[:40]),
+            ("STATUS", "Pending review"),
+        ],
+        fallback_text=f"Quest proof submitted for '{claim.get('quest_title')}'.",
+    )
 
     return {"ok": True, "claim": claim}
 
@@ -1601,6 +1587,22 @@ def _display_log(conn, row, usernames):
         title = details.get("quest_title") or entry["_claim_title"] or entry["_quest_title"]
         if title:
             display = {"quest": title, **display}
+        if action in ("claim_rewarded", "le_ticket_created") and entry["_claim_id"]:
+            submitted = conn.execute(
+                "SELECT details FROM quest_logs WHERE target_id = ? AND action = 'claim_submitted' "
+                "AND id < ? ORDER BY id LIMIT 1", (entry["_claim_id"], entry["id"]),
+            ).fetchone()
+            reviewed = conn.execute(
+                "SELECT 1 FROM quest_logs WHERE target_id = ? AND action IN ('claim_approved', 'claim_override') "
+                "AND id < ? LIMIT 1", (entry["_claim_id"], entry["id"]),
+            ).fetchone()
+            if submitted and not reviewed:
+                try:
+                    submission_details = json.loads(submitted["details"] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    submission_details = {}
+                if isinstance(submission_details, dict) and submission_details.get("status") == "rewarding":
+                    display["review"] = "Automatically rewarded without staff review"
         if action == "claim_rewarded" and entry["_reward_choice"]:
             display.setdefault("base_ep", entry["_base_ep"])
             display.setdefault("quest_points", entry["_quest_points"])
@@ -1689,7 +1691,7 @@ def admin_query_logs(filters: dict) -> dict:
         pages = max(1, (total + per_page - 1) // per_page)
         page = min(page, pages)
         rows = conn.execute(
-            """SELECT l.*, c.username AS _claim_username, c.quest_title AS _claim_title,
+            """SELECT l.*, c.id AS _claim_id, c.username AS _claim_username, c.quest_title AS _claim_title,
                 c.reward_choice AS _reward_choice, c.base_ep AS _base_ep, c.converted_ep AS _converted_ep,
                 c.le_amount AS _le_amount, c.quest_points AS _quest_points, c.discord_id AS _claim_discord_id,
                 t.username AS _ticket_username, t.discord_id AS _ticket_discord_id,
