@@ -770,6 +770,66 @@ class QuestBrowserTests(unittest.TestCase):
         }"""))
         self.assertEqual(self.errors, [])
 
+    def test_pasted_proof_images_are_attached_and_submitted(self):
+        page = self.page
+        self.quest.update(can_claim=True)
+        page.evaluate("""() => {
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        page.locator("[data-quest-claim=first]").click()
+        page.locator("#questProofFile").set_input_files(
+            {"name": "proof.pdf", "mimeType": "application/pdf", "buffer": b"original"}
+        )
+        paste_image = """({name, target}) => {
+            const clipboard = new DataTransfer();
+            clipboard.items.add(new File(['pasted image bytes'], name, {type: 'image/png'}));
+            const event = new ClipboardEvent('paste', {clipboardData: clipboard, bubbles: true, cancelable: true});
+            document.querySelector(target).dispatchEvent(event);
+            return event.defaultPrevented;
+        }"""
+        self.assertTrue(page.evaluate(paste_image, {"name": "screenshot.png", "target": "body"}))
+        self.assertEqual(page.locator("#questProofFileName").inner_text(), "screenshot.png")
+        self.assertTrue(page.locator("#questProofNote").evaluate("""el => {
+            const clipboard = new DataTransfer();
+            clipboard.items.add('A proof note', 'text/plain');
+            return el.dispatchEvent(new ClipboardEvent('paste', {
+                clipboardData: clipboard, bubbles: true, cancelable: true
+            }));
+        }"""))
+        self.assertEqual(page.locator("#questProofFileName").inner_text(), "screenshot.png")
+        page.locator("#questProofFile").set_input_files(
+            {"name": "replacement.pdf", "mimeType": "application/pdf", "buffer": b"replacement"}
+        )
+        self.assertEqual(page.locator("#questProofFileName").inner_text(), "replacement.pdf")
+        self.assertTrue(page.evaluate(paste_image, {"name": "image", "target": "#questProofNote"}))
+        self.assertEqual(page.locator("#questProofFileName").inner_text(), "pasted-image.png")
+        page.locator("#questClaimCancel").click()
+        page.locator("[data-quest-claim=first]").click()
+        self.assertEqual(page.locator("#questProofFileName").inner_text(), "No file selected")
+        self.assertTrue(page.evaluate(paste_image, {"name": "screenshot.png", "target": "#questProofNote"}))
+
+        uploads = []
+
+        def record_upload(route):
+            uploads.append(route.request.post_data_buffer)
+            route.fulfill(content_type="application/json", body=json.dumps({"url": "/uploads/0123456789abcdef_proof.png"}))
+
+        page.route("**/api/upload", record_upload)
+        page.locator("#questProofNote").fill("Pasted proof")
+        page.locator("#questClaimForm [type=submit]").click()
+        page.locator("#questClaimBackdrop.open").wait_for(state="hidden")
+        self.assertEqual(len(uploads), 1)
+        self.assertIn(b'filename="screenshot.png"', uploads[0])
+        self.assertIn(b"pasted image bytes", uploads[0])
+        self.assertTrue(any(path == "/api/quests/first/claim" and
+                            data["proof_url"] == "/uploads/0123456789abcdef_proof.png" and
+                            data["proof_note"] == "Pasted proof" for _, path, data in self.calls))
+        self.assertEqual(self.errors, [])
+
     def test_board_filters_claim_controls_and_loading_shell(self):
         page = self.page
         self.quest.update(can_claim=True, all_ep_total=100,

@@ -404,8 +404,8 @@
               '<div class="quest-form-label"><span>Upload proof</span><div class="quest-file-control">' +
               '<input class="quest-file-input" id="questProofFile" type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.avif,.pdf">' +
               '<label class="quest-btn" for="questProofFile">Choose file</label>' +
-              '<span id="questProofFileName">No file selected</span></div>' +
-              '<small>Images or PDF, up to 5 MB. For video, use a link.</small></div>' +
+              '<span id="questProofFileName" aria-live="polite">No file selected</span></div>' +
+              '<small>Paste an image or choose an image or PDF, up to 5 MB. For video, use a link.</small></div>' +
               '<label class="quest-form-label">Notes<textarea id="questProofNote" rows="4" placeholder="Explain how you completed the quest."></textarea></label>'
             : '<p class="quest-modal-note">Your tracked progress has been verified and will be rewarded immediately.</p>') +
           '<div class="quest-modal-actions"><button type="button" class="quest-btn" id="questClaimCancel">Cancel</button>' +
@@ -539,5 +539,39 @@
     if (!window.state || !window.state.loggedIn || panel.classList.contains('active')) loadBoard(true);
   };
   window.loadQuestBoard = function () { loadBoard(true); };
+  document.addEventListener('paste', function (event) {
+    var backdrop = document.getElementById('questClaimBackdrop');
+    var proofFile = document.getElementById('questProofFile');
+    if (!panel.classList.contains('active') || !backdrop || !backdrop.classList.contains('open') ||
+        !proofFile || !event.clipboardData) return;
+    var extensions = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
+      'image/webp': 'webp', 'image/avif': 'avif',
+    };
+    var items = event.clipboardData.items;
+    var unsupportedImage = false;
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      if (item.kind !== 'file' || item.type.indexOf('image/') !== 0) continue;
+      var extension = extensions[item.type];
+      if (!extension) {
+        unsupportedImage = true;
+        continue;
+      }
+      var file = item.getAsFile();
+      if (!file) continue;
+      if (!file.name.toLowerCase().endsWith('.' + extension) &&
+          !(extension === 'jpg' && /\.jpeg$/i.test(file.name))) {
+        file = new File([file], 'pasted-image.' + extension, { type: file.type });
+      }
+      var files = new DataTransfer();
+      files.items.add(file);
+      proofFile.files = files.files;
+      proofFile.dispatchEvent(new Event('change', { bubbles: true }));
+      event.preventDefault();
+      return;
+    }
+    if (unsupportedImage) showToast('Paste a PNG, JPG, GIF, WebP or AVIF image.', 'warn');
+  });
   if (panel.classList.contains('active')) loadBoard();
 }());
