@@ -81,6 +81,79 @@ class ModalBrowserTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_guild_points_leaderboard_uses_guild_ranks(self):
+        ranks = ("owner", "chief", "strategist", "captain", "recruiter", "recruit")
+        members = {
+            rank: {rank + "Name": {"uuid": "uuid-" + rank, "role": "player"}}
+            for rank in ranks
+        }
+        players = [
+            {
+                "uuid": "UUID-" + rank if rank != "chief" else None,
+                "username": "OldOwnerName" if rank == "owner" else rank.upper() + "NAME",
+                "rank": "captain" if rank == "strategist" else "player",
+                "points": 100 - i,
+            }
+            for i, rank in enumerate(ranks)
+        ]
+        players.extend([
+            {"username": "SnapshotOnly", "rank": "Captain", "points": 10},
+            {"username": "Unknown", "rank": "player", "points": 5},
+        ])
+        board = {"players": players, "total_points": sum(p["points"] for p in players)}
+        responses = {
+            "/api/guild/prefix/ESI": {"name": "Empire of Sindria", "prefix": "ESI", "members": members},
+            "/api/guild/points": {
+                "available": True, "current_cycle": board, "previous_cycle": board, "both": board,
+            },
+        }
+
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                self.skipTest("Playwright Chromium is not installed")
+            try:
+                browser = playwright.chromium.launch()
+            except PlaywrightError as exc:
+                self.skipTest(f"Playwright Chromium cannot start: {exc}")
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 850})
+
+                def route(request):
+                    path = urlparse(request.request.url).path
+                    if path in responses:
+                        request.fulfill(content_type="application/json", body=json.dumps(responses[path]))
+                    else:
+                        self.route(request)
+
+                page.route("**/*", route)
+                page.goto("http://modals.test/")
+                page.wait_for_function(
+                    "Array.from(document.scripts).some(s => s.src.endsWith('/js/bot.js'))"
+                )
+                page.locator('[data-panel="guild"]').click()
+                page.locator("#esiPointsCard").click()
+                popup = page.locator("#esiPointsPopup.open")
+
+                for tab in ("current", "previous", "both"):
+                    popup.locator(f'[data-tab="{tab}"]').click()
+                    for player, rank in zip(players, ranks):
+                        row = popup.locator(".owed-aspects-row").filter(has=page.locator(
+                            f'[data-username="{player["username"]}"]'
+                        ))
+                        badge = row.locator(f".guild-rank-{rank}")
+                        self.assertEqual(badge.count(), 1)
+                        self.assertEqual(badge.text_content(), rank.capitalize())
+                    self.assertEqual(
+                        popup.locator('.owed-aspects-row:has([data-username="SnapshotOnly"]) .guild-rank-captain').count(),
+                        1,
+                    )
+                    self.assertEqual(
+                        popup.locator('.owed-aspects-row:has([data-username="Unknown"]) .guild-rank-badge').count(),
+                        0,
+                    )
+            finally:
+                browser.close()
+
     def test_modal_backdrops_and_scrolling(self):
         with sync_playwright() as playwright:
             browsers = [playwright.firefox, playwright.chromium]

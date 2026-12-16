@@ -639,7 +639,7 @@
       const group = members[role];
       if (!group || typeof group !== 'object') continue;
       for (const [name, data] of Object.entries(group)) {
-        out.push({ name, role, ...data });
+        out.push({ ...data, name, role });
       }
     }
     out.sort((a, b) => (a.contributionRank || 999) - (b.contributionRank || 999));
@@ -877,6 +877,10 @@
 
     /* which tab is active inside the points popup: 'current' | 'previous' | 'both' */
     let pointsActiveTab = 'current';
+    const memberRanksByName = new Map(flatMembers.map(m => [m.name.toLowerCase(), m.role]));
+    const memberRanksByUuid = new Map(
+      flatMembers.filter(m => m.uuid).map(m => [m.uuid.toLowerCase(), m.role])
+    );
 
     function renderPointsPopup() {
       const data = window.esiPointsData || {};
@@ -921,7 +925,11 @@
         <div class="owed-aspects-popup-list">
           ${players.length
             ? players.map(p => {
-                const rank = p.rank ? `<span class="guild-rank-badge guild-rank-${escAttr(p.rank)}">${escHtml(capFirst(p.rank))}</span>` : '';
+                const fallbackRank = String(p.rank || '').trim().toLowerCase();
+                const role = memberRanksByUuid.get(String(p.uuid || '').trim().toLowerCase())
+                  || memberRanksByName.get(String(p.username || '').trim().toLowerCase())
+                  || (RANK_PRIORITY[fallbackRank] > 0 ? fallbackRank : '');
+                const rank = role ? `<span class="guild-rank-badge guild-rank-${escAttr(role)}">${escHtml(capFirst(role))}</span>` : '';
                 const posClass = p.position === 1 ? ' top1' : p.position === 2 ? ' top2' : p.position === 3 ? ' top3' : '';
                 return `
                 <div class="owed-aspects-row">
