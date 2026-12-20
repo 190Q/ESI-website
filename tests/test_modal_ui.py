@@ -81,6 +81,81 @@ class ModalBrowserTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_player_points_modal_uses_profile_rank_for_ep_classification(self):
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                self.skipTest("Playwright Chromium is not installed")
+            try:
+                browser = playwright.chromium.launch()
+            except PlaywrightError as exc:
+                self.skipTest(f"Playwright Chromium cannot start: {exc}")
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 850})
+
+                def route(request):
+                    path = urlparse(request.request.url).path
+                    if path == "/api/guild/aspects":
+                        data = {"members": {}}
+                    elif path in ("/api/player/Rastrelly", "/api/player/Captain"):
+                        name = path.rsplit("/", 1)[-1]
+                        data = {
+                            "username": name, "uuid": name, "characters": {},
+                            "guild": {"name": "Empire of Sindria", "prefix": "ESI",
+                                      "rank": "Chief" if name == "Rastrelly" else "Captain"},
+                        }
+                    elif path in ("/api/player/Rastrelly/points", "/api/player/Captain/points"):
+                        name = path.split("/")[3]
+                        stored_dirty = int(name == "Captain")
+                        history = [
+                            {"reason": "War", "points_gained": 3, "is_dirty": stored_dirty},
+                            {"reason": "Guild Raid", "points_gained": 10, "is_dirty": stored_dirty},
+                            {"reason": "Quest: Test", "points_gained": 4, "is_dirty": stored_dirty},
+                            {"reason": "Event", "points_gained": 5, "is_dirty": 0},
+                            {"reason": "Quest reward: Test", "points_gained": 7, "is_dirty": 1,
+                             "source": "quest_reward"},
+                            {"reason": "Quest LE converted: Test", "points_gained": 20, "is_dirty": 0,
+                             "source": "quest_reward"},
+                        ]
+                        section = {"label": "Cycle", "history": history}
+                        data = {
+                            "available": True, "found": True, "username": name, "uuid": name,
+                            "guild_rank": "captain" if name == "Rastrelly" else "chief",
+                            "current_cycle": section, "previous_cycle": section, "both": section,
+                        }
+                    else:
+                        self.route(request)
+                        return
+                    request.fulfill(content_type="application/json", body=json.dumps(data))
+
+                page.route("**/*", route)
+                page.goto("http://modals.test/")
+                page.wait_for_function("window.lookupPlayer != null && window.FrontendMetricMasks != null")
+                for name, totals, dirty_count, hr_note in (
+                    ("Rastrelly", "25 CEP / 24 DEP", 4, True),
+                    ("Captain", "42 CEP / 7 DEP", 1, False),
+                ):
+                    page.locator("#playerInput").fill(name)
+                    page.locator("#searchPlayerBtn").click()
+                    page.wait_for_function(
+                        "name => document.querySelector('#playerName')?.textContent === name", arg=name,
+                    )
+                    page.locator("#playerEsiPointsCard").click()
+                    popup = page.locator("#playerEsiPointsPopup.open")
+                    page.wait_for_function(
+                        "([name, totals]) => document.querySelector('#playerEsiPointsPopup.open')"
+                        "?.textContent.includes('ESI Points for ' + name) && "
+                        "document.querySelector('#playerEsiPointsPopup.open')?.textContent.includes(totals)",
+                        arg=[name, totals],
+                    )
+                    for tab in ("current", "previous", "both"):
+                        popup.locator(f'[data-tab="{tab}"]').click()
+                        self.assertIn(totals, popup.locator(".esi-points-section-totals").inner_text())
+                        self.assertEqual(popup.locator(".esi-points-reason span").count(), dirty_count)
+                        self.assertEqual("HR rank:" in popup.inner_text(), hr_note)
+                    popup.locator("#playerEsiPointsClose").click()
+            finally:
+                browser.close()
+
     def test_guild_points_leaderboard_uses_guild_ranks(self):
         ranks = ("owner", "chief", "strategist", "captain", "recruiter", "recruit")
         members = {

@@ -1812,7 +1812,7 @@
           : '';
         const hrRank = playerPointsData.guild_rank;
         const hrNote = (hrRank === 'strategist' || hrRank === 'chief' || hrRank === 'owner')
-          ? '<div class="esi-points-rank-row" style="color:var(--text-faint);font-style:italic">HR rank: Guild Raids and Wars do not count toward LE.</div>'
+          ? '<div class="esi-points-rank-row" style="color:var(--text-faint);font-style:italic">HR rank: Guild Raids, Wars and Quests do not count toward LE.</div>'
           : '';
 
         ptsPopup.innerHTML = `
@@ -1885,7 +1885,10 @@
         .then(data => {
           const maskApi = getMetricMaskApi();
           playerPointsData = (maskApi && typeof maskApi.applyPlayerPointsDataForDisplay === 'function')
-            ? maskApi.applyPlayerPointsDataForDisplay(data, playerMaskContextFromIdentity(p.username, data && data.uuid))
+            ? maskApi.applyPlayerPointsDataForDisplay(data, {
+                ...playerMaskContextFromIdentity(p.username, data && data.uuid),
+                guild_rank: p.guild && p.guild.rank,
+              })
             : data;
           const cardVal = document.getElementById('playerEsiPointsVal');
           if (cardVal) {

@@ -29,6 +29,7 @@
     'wars', 'worldEvents',
   ];
   const FRONTEND_MASK_HR_RANKS = { strategist: true, chief: true, owner: true };
+  const FRONTEND_MASK_NON_HR_RANKS = { recruit: true, recruiter: true, captain: true };
 
   function _frontendMaskClone(obj) {
     if (!obj || typeof obj !== 'object') return obj;
@@ -118,7 +119,7 @@
   function _frontendMaskCalcLeFromRows(rows, rank) {
     var rankName = String(rank || '').trim().toLowerCase();
     var isHr = !!FRONTEND_MASK_HR_RANKS[rankName];
-    var isNonHr = ['recruit', 'recruiter', 'captain'].indexOf(rankName) !== -1;
+    var isNonHr = !!FRONTEND_MASK_NON_HR_RANKS[rankName];
     var points = 0;
     rows.forEach(function (row) {
       if (row && row.source === 'quest_reward') return;
@@ -186,6 +187,14 @@
     if (!section || typeof section !== 'object') return section;
     var out = _frontendMaskClone(section);
     var filteredHistory = _frontendMaskFilterHistoryRows(out.history, ctx);
+    var rankName = String(rank || '').trim().toLowerCase();
+    var isHr = !!FRONTEND_MASK_HR_RANKS[rankName];
+    var isNonHr = !!FRONTEND_MASK_NON_HR_RANKS[rankName];
+    filteredHistory.forEach(function (row) {
+      if (row && row.source !== 'quest_reward' && (isHr || isNonHr) && _frontendMaskReasonIsDirty(row.reason)) {
+        row.is_dirty = isHr ? 1 : 0;
+      }
+    });
     out.history = filteredHistory;
     var totalPoints = filteredHistory.reduce(function (s, row) {
       return s + (Number((row && row.points_gained) || 0) || 0);
@@ -221,7 +230,10 @@
       uuid: out.uuid || (ctx && ctx.uuid),
       username: out.username || (ctx && ctx.username),
     };
-    var rank = out.guild_rank || null;
+    var profileRank = String((ctx && ctx.guild_rank) || '').trim().toLowerCase();
+    var rank = (FRONTEND_MASK_HR_RANKS[profileRank] || FRONTEND_MASK_NON_HR_RANKS[profileRank])
+      ? profileRank : out.guild_rank || null;
+    out.guild_rank = rank;
     out.current_cycle = _frontendMaskApplyToPlayerSection(out.current_cycle, playerCtx, rank);
     out.previous_cycle = _frontendMaskApplyToPlayerSection(out.previous_cycle, playerCtx, rank);
     out.both = _frontendMaskApplyToPlayerSection(out.both, playerCtx, rank);
