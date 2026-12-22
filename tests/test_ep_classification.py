@@ -119,6 +119,15 @@ def test_missing_rank_preserves_dirty_wars_and_raids_in_both_cycles_and_shop(poi
     assert (fallback["clean_ep"], fallback["dirty_ep"]) == (5, 13)
 
 
+def test_war_history_preserves_recorded_ep_awards(points_app):
+    rows = [
+        {"record_id": "ffa-war", "reason": "War - FFA", "points_gained": 1},
+        {"record_id": "normal-war", "reason": "War", "points_gained": 3},
+    ]
+
+    assert points_app._points_expand_grouped_reason_rows(rows) == rows
+
+
 def test_hr_wars_and_raids_are_dirty_even_if_stored_as_clean(points_app, tmp_path, monkeypatch):
     routes = points_app
     table = "player_" + PLAYER_UUID.replace("-", "_")

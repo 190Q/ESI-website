@@ -6323,7 +6323,6 @@ def _points_expand_grouped_reason_rows(history_rows):
     """Split grouped reason rows into per-event chunks."""
     chunk_by_reason = {
         "guild raid": 10,
-        "war": 1,
     }
 
     expanded = []
