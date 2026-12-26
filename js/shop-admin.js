@@ -2590,7 +2590,12 @@
     // Assigned Creator (hidden for donate)
     h += '<div class="ie-section" data-ie-creator><div class="ie-section-title">Assigned Creator</div>';
     h += '<div class="ie-field ie-field--full"><label class="ie-label">Creator</label>';
-    h += '<select id="ieCreator" class="ie-input"><option value="">None</option></select>';
+    h += '<select id="ieCreator" class="ie-input"><option value="">None</option>' +
+      (it.creator_discord_id
+        ? '<option value="' + esc(it.creator_discord_id) + '" selected>' +
+          esc(it.creator_username || it.creator_discord_id) + '</option>'
+        : '') +
+      '</select>';
     h += '<div class="ie-hint">Assign this item to a creator. It will appear in their Creator Studio.</div>';
     h += '</div></div>';
 
@@ -3304,7 +3309,9 @@
     }
     _ieRenderImageList(imgList);
     if (!isNew && !_ieEditBaselineSnapshot) {
-      _ieEditBaselineSnapshot = _serializeEditorState();
+      var baselineState = _ieCollect(modal);
+      baselineState.creator_discord_id = (origItem && origItem.creator_discord_id) || null;
+      _ieEditBaselineSnapshot = JSON.stringify(baselineState);
     }
     _syncEditSubmitButton();
 

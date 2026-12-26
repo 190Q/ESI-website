@@ -118,8 +118,25 @@ class CreatorShopBrowserTests(unittest.TestCase):
             data = {"ok": True}
         elif path == "/api/admin/shop/state":
             data = {"shop_enabled": True, "is_parliament": True}
+        elif path == "/api/admin/shop/creators":
+            data = {"creators": [{"discord_id": "active-creator", "username": "Active Creator"}]}
         elif path == "/api/admin/shop/items":
             data = self.creator_items
+        elif path.startswith("/api/admin/shop/items/") and request.method == "PUT":
+            item_id = path.rsplit("/", 1)[-1]
+            item = next(item for item in self.creator_items if item["id"] == item_id)
+            item.update(request.post_data_json)
+            creator_id = request.post_data_json.get("creator_discord_id")
+            item["creator_discord_id"] = creator_id
+            item["creator_valid"] = creator_id != "inactive-creator" if creator_id else None
+            item["creator_orphaned"] = creator_id == "inactive-creator"
+            item["creator_username"] = (
+                "Former Creator" if creator_id == "inactive-creator"
+                else "Active Creator" if creator_id else None
+            )
+            data = {"ok": True, "item": item}
+        elif path.endswith("/override") and path.startswith("/api/admin/shop/items/"):
+            data = {"ok": True}
         elif path == "/api/admin/shop/bids/b1/remove":
             self.bids = []
             data = {"ok": True}
@@ -303,6 +320,64 @@ class CreatorShopBrowserTests(unittest.TestCase):
         with page.expect_request("**/api/admin/shop/items/normal-bin") as request:
             page.locator("#ieSubmit").click()
         self.assertEqual(request.value.post_data_json["variants"][0]["description"], "**New**")
+        self.assertEqual(self.errors, [])
+
+    def test_inactive_creator_can_be_removed_reassigned_or_reenabled(self):
+        self.creator_items.extend([
+            {
+                "id": "orphan-none", "name": "Unassign creator", "type": "bin",
+                "active": True, "price": 10, "creator_discord_id": "inactive-creator",
+                "creator_valid": False, "creator_orphaned": True,
+                "creator_username": "Former Creator",
+            },
+            {
+                "id": "orphan-reassign", "name": "Reassign creator", "type": "bin",
+                "active": True, "price": 10, "creator_discord_id": "inactive-creator",
+                "creator_valid": False, "creator_orphaned": True,
+                "creator_username": "Former Creator",
+            },
+            {
+                "id": "orphan-reactivate", "name": "Reactivate item", "type": "bin",
+                "active": False, "price": 10, "creator_discord_id": "inactive-creator",
+                "creator_valid": False, "creator_orphaned": True,
+                "creator_username": "Former Creator",
+            },
+        ])
+        page = self.page
+        page.locator("#panel-shop-admin").evaluate("(el) => el.classList.add('active')")
+
+        page.locator("[data-edit-item='orphan-none']").click()
+        page.wait_for_function(
+            "Array.from(document.querySelector('#ieCreator').options).some(o => o.value === 'inactive-creator')"
+        )
+        self.assertFalse(page.locator("#ieSubmit").is_visible())
+        page.locator("#ieCreator").select_option("")
+        self.assertTrue(page.locator("#ieSubmit").is_visible())
+        with page.expect_request("**/api/admin/shop/items/orphan-none") as request:
+            page.locator("#ieSubmit").click()
+        self.assertIsNone(request.value.post_data_json["creator_discord_id"])
+
+        page.locator("[data-edit-item='orphan-reassign']").click()
+        page.wait_for_function(
+            "Array.from(document.querySelector('#ieCreator').options).some(o => o.value === 'inactive-creator')"
+        )
+        page.locator("#ieCreator").select_option("active-creator")
+        self.assertTrue(page.locator("#ieSubmit").is_visible())
+        with page.expect_request("**/api/admin/shop/items/orphan-reassign") as request:
+            page.locator("#ieSubmit").click()
+        self.assertEqual(request.value.post_data_json["creator_discord_id"], "active-creator")
+
+        page.locator("[data-toggle-id='orphan-reactivate'] input").check()
+        page.locator("[data-item-id='orphan-reactivate'] .sa-pill--creator-orphaned").wait_for()
+        page.locator("[data-edit-item='orphan-reactivate']").click()
+        page.wait_for_function(
+            "Array.from(document.querySelector('#ieCreator').options).some(o => o.value === 'inactive-creator')"
+        )
+        self.assertEqual(page.locator("#ieCreator").input_value(), "inactive-creator")
+        self.assertIn(
+            "Inactive / Removed",
+            page.locator("#ieCreator option:checked").inner_text(),
+        )
         self.assertEqual(self.errors, [])
 
     def test_owned_saved_items_are_removed_without_writing_during_maintenance(self):

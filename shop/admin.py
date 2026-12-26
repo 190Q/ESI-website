@@ -204,18 +204,18 @@ def admin_list_items() -> list:
 
 def admin_list_all_items_unfiltered() -> list:
     """Return every item regardless of visibility, with overrides applied and creator status enriched."""
+    valid_creator_ids = set()
+    try:
+        from shop.creator import get_all_creator_ids
+        valid_creator_ids = get_all_creator_ids()
+    except Exception:
+        pass
+
     _reload_items()
     from shop.items import _load_json, _load_overrides, _merge
     items = _load_json()
     overrides = _load_overrides()
     merged = _merge(items, overrides)
-
-    valid_creator_ids = set()
-    try:
-        from shop.creator import get_all_creator_ids, _resolve_creator_username
-        valid_creator_ids = get_all_creator_ids()
-    except Exception:
-        pass
 
     for it in merged:
         c_did = (it.get("creator_discord_id") or "").strip()

@@ -39,7 +39,13 @@ class CreatorShopTests(unittest.TestCase):
         now = datetime.now(UTC)
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript("""
-                CREATE TABLE item_overrides (item_id TEXT PRIMARY KEY, active INTEGER, stock INTEGER);
+                CREATE TABLE item_overrides (
+                    item_id TEXT PRIMARY KEY, active INTEGER, stock INTEGER,
+                    updated_by TEXT, updated_at TEXT
+                );
+                CREATE TABLE creator_flags (
+                    discord_id TEXT PRIMARY KEY, granted_at TEXT, granted_by TEXT
+                );
                 CREATE TABLE auctions (
                     auction_id TEXT PRIMARY KEY, item_id TEXT, status TEXT,
                     current_highest_bid INTEGER, current_highest_bidder_uuid TEXT,
@@ -89,9 +95,11 @@ class CreatorShopTests(unittest.TestCase):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.valid_creator = mock.patch.object(items, "_has_valid_creator", return_value=True)
-        self.valid_creator.start()
-        self.addCleanup(self.valid_creator.stop)
+        self.creator_ids_patch = mock.patch.object(
+            creator, "get_all_creator_ids", return_value={"owner", "other"}
+        )
+        self.creator_ids = self.creator_ids_patch.start()
+        self.addCleanup(self.creator_ids_patch.stop)
         items.reload()
 
     def test_variant_description_survives_admin_normalization_and_creator_approval(self):
@@ -127,13 +135,45 @@ class CreatorShopTests(unittest.TestCase):
         self.assertEqual(len(manager), len(self.catalogue_items))
         self.assertTrue(next(i for i in manager if i["id"] == "other-hidden")["visibility_blocked"])
 
-    def test_invalid_creator_remains_hidden_even_from_owner_and_manager(self):
-        self.valid_creator.stop()
-        with mock.patch.object(items, "_has_valid_creator",
-                               side_effect=lambda item: item.get("creator_discord_id") != "owner"):
-            visible = items.get_items(tags={"squire"}, user_position=10,
-                                      include_blocked=True, discord_id="owner")
-        self.assertFalse(any(item["creator_discord_id"] == "owner" for item in visible))
+    def test_active_items_from_inactive_creators_remain_visible(self):
+        self.creator_ids.return_value = {"other"}
+        visible = items.get_items(tags={"squire"}, user_position=10, include_blocked=True)
+        by_id = {item["id"]: item for item in visible}
+        self.assertTrue(by_id["own-bin"]["active"])
+        self.assertEqual(by_id["own-bin"]["creator_discord_id"], "owner")
+
+    def test_inactive_creator_items_are_deactivated_and_can_be_reenabled(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executemany(
+                "INSERT INTO creator_flags (discord_id, granted_at, granted_by) VALUES (?, ?, ?)",
+                [("owner", "now", "test"), ("other", "now", "test")],
+            )
+            conn.commit()
+        with mock.patch.object(
+            creator,
+            "check_creator_eligibility",
+            side_effect=lambda discord_id: (discord_id == "other", "No longer in the guild"),
+        ):
+            self.assertEqual(creator.reconcile_creators(), {"other"})
+
+        with closing(sqlite3.connect(self.db)) as conn:
+            owner_overrides = {
+                row[0]: (row[1], row[2])
+                for row in conn.execute(
+                    "SELECT item_id, active, updated_by FROM item_overrides "
+                    "WHERE item_id IN ('own-bin', 'own-hidden', 'own-auction')"
+                )
+            }
+        self.assertEqual(set(owner_overrides), {"own-bin", "own-hidden", "own-auction"})
+        self.assertTrue(all(active == 0 for active, _ in owner_overrides.values()))
+        self.assertTrue(all(actor == "system:creator_inactive" for _, actor in owner_overrides.values()))
+
+        admin.admin_set_override("own-bin", active=True, stock=None, updated_by="Shop Admin")
+        self.creator_ids_patch.stop()
+        with mock.patch.object(creator, "check_creator_eligibility", return_value=(True, "")):
+            item = items.get_item("own-bin", tags={"squire"}, user_position=10)
+        self.assertTrue(item["active"])
+        self.assertEqual(item["creator_discord_id"], "owner")
 
     def test_bin_listing_includes_owners_restricted_item(self):
         with (

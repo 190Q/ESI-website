@@ -152,16 +152,13 @@ def _ensure_loaded() -> None:
     if not _loaded or (_time.monotonic() - _loaded_at) > _CACHE_TTL:
         reload()
 
-def _has_valid_creator(item: dict) -> bool:
-    """Return True if the item has no creator or its assigned creator is active and eligible."""
-    c_did = (item.get("creator_discord_id") or "").strip()
-    if not c_did:
-        return True
+def _sync_creator_status() -> None:
+    """Reconcile creator eligibility before returning shop items."""
     try:
-        from shop.creator import is_creator
-        return is_creator(c_did)
+        from shop.creator import get_all_creator_ids
+        get_all_creator_ids()
     except Exception:
-        return False
+        pass
 
 def _is_item_creator(item: dict, discord_id: str) -> bool:
     return bool(discord_id and item.get("creator_discord_id") == discord_id)
@@ -176,9 +173,6 @@ def _is_visible(item: dict, tags: set | None,
     *user_position* is the user's 1-indexed leaderboard position in the
     previous cycle, or None if unknown / not ranked.
     """
-    if not _has_valid_creator(item):
-        return False
-
     # Rank-based visibility
     allowed = item.get("visible_to_ranks")
     if allowed is not None:
@@ -284,6 +278,7 @@ def get_items(tags: set | None = None,
               include_blocked: bool = False,
               discord_id: str = "") -> list:
     """Return every catalogue item visible to a user with tags."""
+    _sync_creator_status()
     _ensure_loaded()
     with _items_lock:
         result = []
@@ -292,8 +287,6 @@ def get_items(tags: set | None = None,
             own_item = _is_item_creator(item, discord_id)
             if not visible:
                 if not include_blocked and not own_item:
-                    continue
-                if not _has_valid_creator(item):
                     continue
             out = _resolve_multi_quantity(item)
             if not visible:
@@ -316,6 +309,7 @@ def get_item_unfiltered(item_id: str) -> dict | None:
 def get_item(item_id: str, tags: set | None = None,
              user_position: int | None = None) -> dict | None:
     """Look up a single item by ID, respecting visibility."""
+    _sync_creator_status()
     _ensure_loaded()
     with _items_lock:
         item = _items_by_id.get(item_id)

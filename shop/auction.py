@@ -349,7 +349,8 @@ def list_auctions(discord_id: str, user_roles: list | None = None,
     now_iso = now.isoformat()
     cutoff = (now - _td(hours=48)).isoformat()
 
-    from shop.creator import item_seller_name
+    from shop.creator import get_all_creator_ids, item_seller_name
+    get_all_creator_ids()
     auctions = []
     seller_names = {}
     if os.path.isfile(_SHOP_DB):
@@ -386,9 +387,6 @@ def list_auctions(discord_id: str, user_roles: list | None = None,
                 # item metadata
                 item = get_item_unfiltered(row["item_id"])
                 if not item:
-                    continue
-                from shop.items import _has_valid_creator
-                if not _has_valid_creator(item):
                     continue
 
                 ends_at = _dt.fromisoformat(row["ends_at"])
@@ -476,6 +474,9 @@ def place_bid(
     if not os.path.isfile(_SHOP_DB):
         raise PurchaseError("Shop database unavailable", 503)
 
+    from shop.creator import get_all_creator_ids
+    get_all_creator_ids()
+
     # read auction state
     shop_conn = sqlite3.connect(_SHOP_DB, timeout=10)
     shop_conn.row_factory = sqlite3.Row
@@ -505,10 +506,6 @@ def place_bid(
         if not item:
             shop_conn.rollback()
             raise PurchaseError("Auction item no longer exists", 400)
-        from shop.items import _has_valid_creator
-        if not _has_valid_creator(item):
-            shop_conn.rollback()
-            raise PurchaseError("This auction item is currently unavailable", 400)
         if _is_item_creator(item, discord_id):
             shop_conn.rollback()
             raise PurchaseError("You cannot bid on your own item", 403)

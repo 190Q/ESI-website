@@ -112,7 +112,7 @@ def test_key_browse_uses_the_same_visibility_and_no_admin_expansion(route_app, m
     monkeypatch.setattr(items, "_items_by_id", {item["id"]: item for item in catalogue})
     monkeypatch.setattr(items, "_loaded", True)
     monkeypatch.setattr(items, "_loaded_at", time.monotonic())
-    monkeypatch.setattr(items, "_has_valid_creator", lambda item: True)
+    monkeypatch.setattr(items, "_sync_creator_status", lambda: None)
     monkeypatch.setattr(shop_bin, "build_user_tags", lambda roles: {"squire"})
     monkeypatch.setattr(shop_bin, "resolve_uuid_for_user", lambda did: ("uuid", "Player"))
     monkeypatch.setattr(shop_bin, "get_user_cycle_position", lambda uuid: 10)

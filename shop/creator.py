@@ -214,6 +214,82 @@ def check_creator_eligibility(discord_id: str) -> tuple[bool, str]:
 
     return True, ""
 
+def _deactivate_creator_items(
+    discord_id: str,
+    *,
+    preserve_manual_activation: bool = False,
+) -> None:
+    """Deactivate active items assigned to an inactive creator."""
+    if not discord_id or not os.path.isfile(_SHOP_DB):
+        return
+    try:
+        from shop.items import _load_json
+        items = _load_json()
+        conn = sqlite3.connect(_SHOP_DB, timeout=5)
+        try:
+            rows = conn.execute(
+                "SELECT item_id, active, updated_by FROM item_overrides"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = [
+                (row[0], row[1], None)
+                for row in conn.execute(
+                    "SELECT item_id, active FROM item_overrides"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return
+    except Exception:
+        return
+
+    overrides = {row[0]: (row[1], row[2]) for row in rows}
+    for item in items:
+        item_id = item.get("id")
+        if not item_id or (item.get("creator_discord_id") or "").strip() != discord_id:
+            continue
+        override = overrides.get(item_id)
+        active = (
+            bool(override[0])
+            if override and override[0] is not None
+            else item.get("active") is not False
+        )
+        if not active:
+            continue
+        if (
+            preserve_manual_activation
+            and override
+            and override[0] is not None
+            and bool(override[0])
+            and override[1]
+            and not str(override[1]).startswith("system:")
+        ):
+            continue
+        try:
+            admin_set_override(
+                item_id,
+                active=False,
+                stock=None,
+                updated_by="system:creator_inactive",
+            )
+        except Exception:
+            pass
+
+def _deactivate_items_for_inactive_creators(valid_creator_ids: set[str]) -> None:
+    """Catch catalogue items whose creator flag was already removed."""
+    try:
+        from shop.items import _load_json
+        assigned_ids = {
+            str(item.get("creator_discord_id") or "").strip()
+            for item in _load_json()
+            if item.get("creator_discord_id")
+        }
+    except Exception:
+        return
+    for discord_id in assigned_ids - valid_creator_ids:
+        _deactivate_creator_items(discord_id, preserve_manual_activation=True)
+
 def reconcile_creators() -> set[str]:
     """Check all creator_flags, revoke status from ineligible members, and return valid IDs."""
     if not os.path.isfile(_SHOP_DB):
@@ -246,6 +322,8 @@ def reconcile_creators() -> set[str]:
                 "system", "creator_flag_revoked", target,
                 {"discord_id": did, "reason": reason, "auto": True},
             )
+            _deactivate_creator_items(did)
+    _deactivate_items_for_inactive_creators(valid_ids)
     return valid_ids
 
 # Creator flag
@@ -281,6 +359,7 @@ def is_creator(discord_id: str) -> bool:
             "system", "creator_flag_revoked", target,
             {"discord_id": discord_id, "reason": reason, "auto": True},
         )
+        _deactivate_creator_items(discord_id)
         return False
 
     return True
@@ -316,6 +395,7 @@ def revoke_creator_flag(discord_id: str, revoked_by: str, target_username: str =
         revoked_by, "creator_flag_revoked", target,
         {"discord_id": discord_id},
     )
+    _deactivate_creator_items(discord_id)
     if notify:
         # DM the user that their creator status has been revoked
         _dm_card_in_background(
