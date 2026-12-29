@@ -88,7 +88,8 @@ def points_app(tmp_path, monkeypatch):
     monkeypatch.setattr(routes, "_POINTS_DB", str(db))
     monkeypatch.setattr(routes, "_points_get_cycle_id", lambda: 17)
     monkeypatch.setattr(routes, "_get_latest_api_db", lambda: None)
-    monkeypatch.setattr(routes, "_points_graph_graid_ep_by_username", lambda cycle_id: {})
+    monkeypatch.setattr(routes, "_TRACKED_GUILD_JSON", str(tmp_path / "missing-tracked.json"))
+    monkeypatch.setattr(routes, "_fetch_cache", lambda path: None)
     monkeypatch.setattr(routes, "apply_leaderboard_row_hooks", lambda row: None)
     monkeypatch.setattr(ep_balance, "_POINTS_DB", str(db))
     monkeypatch.setattr(ep_balance, "_SHOP_DB", str(tmp_path / "missing-shop.db"))
@@ -126,6 +127,79 @@ def test_war_history_preserves_recorded_ep_awards(points_app):
     ]
 
     assert points_app._points_expand_grouped_reason_rows(rows) == rows
+
+
+def test_boundary_day_raids_are_not_recovered_into_adjacent_cycles(points_app, monkeypatch):
+    routes = points_app
+    member = {
+        "username": "Player",
+        "metricDates": ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-28", "2026-12-29"],
+        "guildRaids": [2, 6, 9, 3, 1, 7],
+    }
+    monkeypatch.setattr(routes, "_fetch_cache", lambda path: {"members": {"player": member}})
+    graphs = {cycle: routes._points_graph_graid_ep_by_username(cycle) for cycle in (17, 18)}
+    assert graphs[17]["player"]["total_ep"] == 20
+    assert graphs[18]["player"]["total_ep"] == 40
+
+    history = [
+        {"cycle_id": 17, "timestamp": "2026-12-14T12:00:00+00:00", "points_gained": 20, "reason": "Guild Raid"},
+        {"cycle_id": 17, "timestamp": "2026-12-15T05:00:00+00:00", "points_gained": 60, "reason": "Guild Raid"},
+        {"cycle_id": 18, "timestamp": "2026-12-15T17:00:00+00:00", "points_gained": 10, "reason": "Guild Raid"},
+        {"cycle_id": 18, "timestamp": "2026-12-16T12:00:00+00:00", "points_gained": 20, "reason": "Guild Raid"},
+        {"cycle_id": 18, "timestamp": "2026-12-17T12:00:00+00:00", "points_gained": 20, "reason": "Guild Raid"},
+        {"cycle_id": 18, "timestamp": "2026-12-28T12:00:00+00:00", "points_gained": 10, "reason": "Guild Raid"},
+        {"cycle_id": 18, "timestamp": "2026-12-29T15:00:00+00:00", "points_gained": 30, "reason": "Guild Raid"},
+    ]
+    trimmed, removed = routes._points_trim_excess_graid_history("Player", [17, 18], history, graphs)
+    assert trimmed == history
+    assert removed == {}
+    recovered, rows = routes._points_apply_graph_graid_fallback("Player", [17, 18], trimmed, graphs)
+    assert recovered == 10
+    assert [(row["cycle_id"], row["timestamp"][:10], row["points_gained"]) for row in rows] == [
+        (18, "2026-12-17", 10),
+    ]
+
+    excess = {"cycle_id": 18, "timestamp": "2026-12-20T12:00:00+00:00", "points_gained": 20, "reason": "Guild Raid"}
+    trimmed, removed = routes._points_trim_excess_graid_history("Player", [17, 18], history + [excess], graphs)
+    assert trimmed == history
+    assert removed == {18: 20}
+
+    member["metricDates"] = ["2026-12-15", "2026-12-16"]
+    member["guildRaids"] = [6, 9]
+    assert routes._points_graph_graid_ep_by_username(17) == {}
+    assert routes._points_graph_graid_ep_by_username(18) == {}
+
+
+def test_guild_ranks_use_tracked_roster_when_snapshot_rank_is_invalid(points_app, tmp_path, monkeypatch):
+    routes = points_app
+    snapshot = tmp_path / "snapshot.db"
+    _snapshot(snapshot, rank="Player")
+    with closing(sqlite3.connect(snapshot)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO player_stats VALUES (?, ?, ?, 'ESI')",
+            [
+                ("Known", "22222222-2222-2222-2222-222222222222", "chief"),
+                ("Mismatch", "33333333-3333-3333-3333-333333333333", "Player"),
+            ],
+        )
+    tracked = {"previous_data": {"members": {"captain": [
+        {"username": "OldName", "uuid": PLAYER_UUID},
+        {"username": "Known", "uuid": "22222222-2222-2222-2222-222222222222"},
+        {"username": "Mismatch", "uuid": "44444444-4444-4444-4444-444444444444"},
+    ]}}}
+    monkeypatch.setattr(routes, "_get_latest_api_db", lambda: str(snapshot))
+    monkeypatch.setattr(routes, "_load_json_file", lambda path: tracked)
+
+    ranks, members, uuids = routes._points_guild_ranks_and_members()
+    assert ranks == {"player": "captain", "known": "chief", "mismatch": ""}
+    assert members == {"player", "known", "mismatch"}
+    assert uuids["player"] == PLAYER_UUID
+
+    monkeypatch.setattr(routes, "_get_latest_api_db", lambda: None)
+    ranks, members, uuids = routes._points_guild_ranks_and_members()
+    assert ranks["oldname"] == "captain"
+    assert "oldname" in members
+    assert uuids["oldname"] == PLAYER_UUID
 
 
 def test_hr_wars_and_raids_are_dirty_even_if_stored_as_clean(points_app, tmp_path, monkeypatch):

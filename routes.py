@@ -6248,29 +6248,62 @@ def _points_player_table(uuid):
 
 
 def _points_guild_ranks_and_members():
-    """Return (guild_ranks, guild_members, guild_uuids) from the latest api DB."""
+    """Return guild ranks and identities from the snapshot and tracked roster."""
+    ranks = {}
+    members = set()
+    uuids = {}
     db = _get_latest_api_db()
-    if not db:
-        return {}, set(), {}
-    try:
-        conn = _sqlite3.connect(db)
-        c = conn.cursor()
-        c.execute("SELECT username, guild_rank, uuid FROM player_stats")
-        ranks = {}
-        members = set()
-        uuids = {}
-        for row in c.fetchall():
-            uname = (row[0] or "").strip()
-            if not uname:
-                continue
-            members.add(uname.lower())
-            ranks[uname.lower()] = (row[1] or "").strip().lower()
-            if row[2]:
-                uuids[uname.lower()] = row[2]
-        conn.close()
+    if db:
+        try:
+            with _closing(_sqlite3.connect(db)) as conn:
+                rows = conn.execute("SELECT username, guild_rank, uuid FROM player_stats").fetchall()
+            for username, rank, uuid in rows:
+                ulow = (username or "").strip().lower()
+                if not ulow:
+                    continue
+                rank = (rank or "").strip().lower()
+                members.add(ulow)
+                ranks[ulow] = rank if _points_hr_rank_status(rank) is not None else ""
+                if uuid:
+                    uuids[ulow] = uuid
+        except _sqlite3.Error:
+            pass
+
+    tracked = _load_json_file(_TRACKED_GUILD_JSON)
+    previous = tracked.get("previous_data") if isinstance(tracked, dict) else None
+    groups = previous.get("members") if isinstance(previous, dict) else None
+    if not isinstance(groups, dict):
         return ranks, members, uuids
-    except Exception:
-        return {}, set(), {}
+
+    snapshot_members = bool(members)
+    names_by_uuid = {uuid.strip().lower(): name for name, uuid in uuids.items()}
+    for rank, entries in groups.items():
+        rank = str(rank or "").strip().lower()
+        if _points_hr_rank_status(rank) is None:
+            continue
+        if isinstance(entries, dict):
+            entries = entries.values()
+        elif not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            ulow = (entry.get("username") or "").strip().lower()
+            uuid = (entry.get("uuid") or "").strip()
+            if not ulow:
+                continue
+            if snapshot_members:
+                name = names_by_uuid.get(uuid.lower()) if uuid else None
+                if not name and ulow in members and not (uuid and uuids.get(ulow)):
+                    name = ulow
+                if name and not ranks.get(name):
+                    ranks[name] = rank
+            else:
+                members.add(ulow)
+                ranks[ulow] = rank
+                if uuid:
+                    uuids[ulow] = uuid
+    return ranks, members, uuids
 
 
 def _points_metric_from_reason(reason):
@@ -6381,6 +6414,8 @@ def _points_graph_graid_ep_by_username(cycle_id):
 
     start, end = _points_get_cycle_bounds(cycle_id)
     start_day = start.date().isoformat()
+    # The next day's delta may begin before the 16:00 cycle boundary.
+    day_after_start = (start + _points_timedelta(days=1)).date().isoformat()
     end_day = end.date().isoformat()
     inferred = {}
 
@@ -6410,7 +6445,7 @@ def _points_graph_graid_ep_by_username(cycle_id):
                 break
             if not isinstance(day, str):
                 continue
-            if day < start_day or day > end_day:
+            if day <= day_after_start or day >= end_day:
                 continue
             saw_cycle_day = True
             if day in recovered_days:
@@ -6427,6 +6462,7 @@ def _points_graph_graid_ep_by_username(cycle_id):
                     for day in ordered_days
                 ],
                 "recovered_days": sorted(recovered_days_in_cycle),
+                "boundary_days": [start_day, day_after_start, end_day],
             }
 
     return inferred
@@ -6492,9 +6528,8 @@ def _points_daily_ep_map_from_rows(daily_rows):
 def _points_normalized_expected_graid_ep(username_lower, cycle_id, cycle_history, cycle_graid_ep_by_user):
     """Return (expected_total_ep, expected_daily_ep_map, has_graph_source).
 
-    Expected EP comes from graph-observed guild-raid deltas only. Real raids are
-    not hard-capped per day here — cache spike invalidation already filters fake
-    outage jumps, and trim only removes history that exceeds the graph.
+    Boundary days use recorded cycle history because graph deltas span the
+    cycle change. Other days use graph-observed guild-raid deltas.
     """
     per_user = cycle_graid_ep_by_user.get(cycle_id) or {}
     has_graph_source = isinstance(per_user, dict) and username_lower in per_user
@@ -6508,6 +6543,14 @@ def _points_normalized_expected_graid_ep(username_lower, cycle_id, cycle_history
         expected_daily = _points_daily_ep_map_from_rows(expected_daily_rows)
         if expected_daily:
             expected_total = max(expected_total, sum(expected_daily.values()))
+        entry = per_user.get(username_lower)
+        if isinstance(entry, dict) and isinstance(entry.get("boundary_days"), list):
+            recorded_daily = _points_recorded_graid_ep_by_day(cycle_history, cycle_id)
+            for day in entry["boundary_days"]:
+                recorded = max(0, int(_safe_number(recorded_daily.get(day, 0))))
+                if recorded:
+                    expected_daily[day] = recorded
+                    expected_total += recorded
 
     return expected_total, expected_daily, has_graph_source
 
