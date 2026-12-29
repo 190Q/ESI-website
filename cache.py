@@ -846,7 +846,9 @@ def _compute_bulk_playtime():
     debug_guild_intervals = []
     debug_guild_interval_by_day_idx = {}
     invalid_graid_day_indexes = set()
+    invalid_graid_users_by_idx = {}
     daily_graid_raw_deltas_by_idx = {}
+    daily_graid_applied_deltas_by_idx = {}
     if api_snapshots and num_mk_days:
         guild_seen_non_zero = {}
         first_snap = api_snapshots[0]
@@ -884,6 +886,9 @@ def _compute_bulk_playtime():
                 "reactivationUsers": [],
             }
             graid_raw_by_user = {}
+            graid_applied_by_user = {}
+            graid_extreme_users = set()
+            seen_users = set()
 
             if i in invalid_transitions:
                 interval_debug["skippedApiGap"] = len(set(prev_snap.keys()) & set(cur_snap.keys()))
@@ -900,7 +905,12 @@ def _compute_bulk_playtime():
                 if (cur_user.get("guildPrefix") or "").upper() != tracked_guild_prefix:
                     continue
 
-                state = guild_seen_non_zero.setdefault(ulow, {
+                identity = cur_user.get("uuid") or prev_user.get("uuid") or ulow
+                if identity in seen_users:
+                    continue
+                seen_users.add(identity)
+
+                state = guild_seen_non_zero.setdefault(identity, {
                     "wars": _safe_number(prev_user.get("wars")) > 0,
                     "guildRaids": prev_user.get("guildRaids") is not None and _safe_number(prev_user.get("guildRaids")) > 0,
                 })
@@ -946,13 +956,6 @@ def _compute_bulk_playtime():
                     elif offset_mode_switched:
                         interval_debug["skippedOffsetSwitch"] += 1
                     else:
-                        graid_raw_by_user[ulow] = int(round(raw_graids))
-                        if raw_graids > 0:
-                            _raw_graids_i = int(round(raw_graids))
-                            interval_debug["guildRaidsRawDelta"] += _raw_graids_i
-                            if _raw_graids_i >= _GRAID_EXTREME_DELTA_THRESHOLD:
-                                interval_debug["graidExtremeUsers"] += 1
-                                interval_debug["graidExtremeRawDelta"] += _raw_graids_i
                         if _is_reactivation_spike(
                             prev_graids, curr_graids, state.get("guildRaids", False),
                             metric_key="guildRaids", prev_snapshot=prev_user, curr_snapshot=cur_user,
@@ -960,14 +963,23 @@ def _compute_bulk_playtime():
                             interval_debug["skippedReactivation"] += 1
                             if raw_graids > 0 and len(interval_debug["reactivationUsers"]) < 20:
                                 interval_debug["reactivationUsers"].append({
-                                    "username": ulow,
+                                    "username": cur_user.get("username") or ulow,
                                     "rawDelta": int(round(raw_graids)),
                                     "prev": int(round(_safe_number(prev_graids))),
                                     "curr": int(round(_safe_number(curr_graids))),
                                 })
                         else:
+                            graid_raw_by_user[identity] = int(round(raw_graids))
+                            if raw_graids > 0:
+                                _raw_graids_i = int(round(raw_graids))
+                                interval_debug["guildRaidsRawDelta"] += _raw_graids_i
+                                if _raw_graids_i >= _GRAID_EXTREME_DELTA_THRESHOLD:
+                                    interval_debug["graidExtremeUsers"] += 1
+                                    interval_debug["graidExtremeRawDelta"] += _raw_graids_i
+                                    graid_extreme_users.add(identity)
                             applied_graids = raw_graids if raw_graids > 0 else 0
                             if applied_graids > 0:
+                                graid_applied_by_user[identity] = int(round(applied_graids))
                                 guild_raids[day_idx] += int(round(applied_graids))
                                 interval_debug["guildRaidsAppliedDelta"] += int(round(applied_graids))
 
@@ -990,10 +1002,12 @@ def _compute_bulk_playtime():
                 )
                 interval_debug["guildRaidsAppliedDelta"] = 0
                 invalid_graid_day_indexes.add(day_idx)
+                invalid_graid_users_by_idx[day_idx] = graid_extreme_users
 
             debug_guild_intervals.append(interval_debug)
             debug_guild_interval_by_day_idx[day_idx] = interval_debug
             daily_graid_raw_deltas_by_idx[day_idx] = graid_raw_by_user
+            daily_graid_applied_deltas_by_idx[day_idx] = graid_applied_by_user
     if daily_graid_raw_deltas_by_idx:
         for day_idx in sorted(daily_graid_raw_deltas_by_idx.keys()):
             if day_idx in invalid_graid_day_indexes:
@@ -1009,6 +1023,7 @@ def _compute_bulk_playtime():
             curr_deltas = daily_graid_raw_deltas_by_idx.get(day_idx) or {}
             next_deltas = daily_graid_raw_deltas_by_idx.get(day_idx + 1) or {}
             rollback_users = 0
+            rollback_user_ids = set()
             rollback_spike_sum = 0
             rollback_drop_sum = 0
             for ulow, curr_raw in curr_deltas.items():
@@ -1021,6 +1036,7 @@ def _compute_bulk_playtime():
                 if abs(next_raw) < max(1, min_required_drop):
                     continue
                 rollback_users += 1
+                rollback_user_ids.add(ulow)
                 rollback_spike_sum += curr_raw
                 rollback_drop_sum += abs(next_raw)
             min_total_drop = int(round(rollback_spike_sum * (_GRAID_ROLLBACK_MATCH_PERCENT / 100.0)))
@@ -1030,6 +1046,7 @@ def _compute_bulk_playtime():
                 and rollback_drop_sum >= max(1, min_total_drop)
             ):
                 invalid_graid_day_indexes.add(day_idx)
+                invalid_graid_users_by_idx[day_idx] = rollback_user_ids
                 dbg = debug_guild_interval_by_day_idx.get(day_idx)
                 if isinstance(dbg, dict):
                     dbg["invalidatedRollbackSpike"] = True
@@ -1056,31 +1073,58 @@ def _compute_bulk_playtime():
             }
     invalid_graid_days = []
     graid_dynamic_offsets = {}
+    invalid_graid_user_days = {}
+    removed_graids_by_idx = {}
     if invalid_graid_day_indexes:
         for _idx in sorted(invalid_graid_day_indexes):
+            _invalid_users = invalid_graid_users_by_idx.get(_idx, set())
             if _idx < len(metric_dates):
-                invalid_graid_days.append(metric_dates[_idx])
+                _day = metric_dates[_idx]
+                invalid_graid_days.append(_day)
+                for _identity in _invalid_users:
+                    invalid_graid_user_days.setdefault(_identity, set()).add(_day)
             if _idx < len(guild_raids):
-                guild_raids[_idx] = 0
+                _applied = daily_graid_applied_deltas_by_idx.get(_idx, {})
+                guild_raids[_idx] = max(0, guild_raids[_idx] - sum(
+                    _applied.get(_identity, 0) for _identity in _invalid_users
+                ))
+                _dbg = debug_guild_interval_by_day_idx.get(_idx)
+                if isinstance(_dbg, dict):
+                    _dbg["guildRaidsAppliedDelta"] = guild_raids[_idx]
             for _ulow, _member in members.items():
+                if (_member.get("uuid") or _ulow) not in _invalid_users:
+                    continue
                 _vals = _member.get("guildRaids")
                 if not isinstance(_vals, list) or _idx >= len(_vals):
                     continue
                 _removed = max(0, int(_safe_number(_vals[_idx])))
                 if _removed <= 0:
                     continue
-                graid_dynamic_offsets[_ulow] = graid_dynamic_offsets.get(_ulow, 0) + _removed
+                _identity = _member.get("uuid") or _ulow
+                removed_graids_by_idx.setdefault(_idx, {})[_identity] = _removed
                 _vals[_idx] = 0
-        _invalid_days_set = set(invalid_graid_days)
-        if _invalid_days_set:
-            for _entry in debug_members.values():
+        _offsets_by_identity = {}
+        for _idx in sorted(daily_graid_raw_deltas_by_idx):
+            for _identity, _delta in daily_graid_raw_deltas_by_idx[_idx].items():
+                if _delta < 0 and _identity in _offsets_by_identity:
+                    _offsets_by_identity[_identity] = max(0, _offsets_by_identity[_identity] + _delta)
+            for _identity, _removed in removed_graids_by_idx.get(_idx, {}).items():
+                _offsets_by_identity[_identity] = _offsets_by_identity.get(_identity, 0) + _removed
+        for _ulow, _member in members.items():
+            _offset = _offsets_by_identity.get(_member.get("uuid") or _ulow, 0)
+            if _offset > 0:
+                graid_dynamic_offsets[_ulow] = _offset
+        if invalid_graid_user_days:
+            for _ulow, _entry in debug_members.items():
+                _member = members.get(_ulow) or {}
+                _invalid_days = invalid_graid_user_days.get(_member.get("uuid") or _ulow, set())
                 _events = (_entry or {}).get("guildRaids", [])
                 if not isinstance(_events, list):
                     continue
                 for _ev in _events:
                     if not isinstance(_ev, dict):
                         continue
-                    if _ev.get("day") in _invalid_days_set and int(_safe_number(_ev.get("appliedDelta", 0))) > 0:
+                    if _ev.get("day") in _invalid_days and int(_safe_number(_ev.get("appliedDelta", 0))) > 0:
                         _ev["appliedDelta"] = 0
                         _ev["reason"] = "invalid_day_spike"
 

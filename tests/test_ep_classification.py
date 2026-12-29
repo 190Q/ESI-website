@@ -173,6 +173,60 @@ def test_boundary_day_raids_are_not_recovered_into_adjacent_cycles(points_app, m
     assert routes._points_graph_graid_ep_by_username(18) == {}
 
 
+def test_raid_progress_and_cycle_history_use_preserved_activity(points_app, tmp_path, monkeypatch):
+    routes = points_app
+    snapshot = tmp_path / "snapshot.db"
+    _snapshot(snapshot, rank="captain")
+    with closing(sqlite3.connect(snapshot)) as conn, conn:
+        conn.execute("ALTER TABLE player_stats ADD COLUMN wars INTEGER")
+        conn.execute("UPDATE player_stats SET wars = 79")
+        conn.execute("CREATE TABLE guild_raid_stats (username TEXT, uuid TEXT, total_graids INTEGER)")
+        conn.execute("INSERT INTO guild_raid_stats VALUES ('Player', ?, 104)", (PLAYER_UUID,))
+
+    table = "player_" + PLAYER_UUID.replace("-", "_")
+    with closing(sqlite3.connect(routes._POINTS_DB)) as conn, conn:
+        conn.execute("DELETE FROM esi_points")
+        conn.execute(f'DELETE FROM "{table}"')
+        conn.executemany(
+            "INSERT INTO esi_points VALUES (?, 'Player', ?, ?, ?, 0)",
+            [(PLAYER_UUID, 18, 270, 270), (PLAYER_UUID, 19, 40, 40)],
+        )
+        conn.executemany(
+            f'INSERT INTO "{table}" VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [
+                ("a", "Player", 160, 18, "Guild Raid", "2026-12-24T12:00:00+00:00", 0),
+                ("b", "Player", 40, 18, "Guild Raid", "2026-12-27T12:00:00+00:00", 0),
+                ("c", "Player", 70, 18, "Guild Raid", "2026-12-29T15:00:00+00:00", 0),
+                ("d", "Player", 40, 19, "Guild Raid", "2026-12-29T17:00:00+00:00", 0),
+            ],
+        )
+    activity = {
+        "guild": {"invalidGuildRaidDays": ["2026-12-24"]},
+        "members": {"player": {
+            "username": "Player",
+            "metricDates": ["2026-12-24", "2026-12-27", "2026-12-29"],
+            "guildRaids": [16, 4, 11],
+            "guildRaidDynamicOffset": 0,
+        }},
+    }
+    monkeypatch.setattr(routes, "_get_latest_api_db", lambda: str(snapshot))
+    monkeypatch.setattr(routes, "_get_graid_fault_offsets", dict)
+    monkeypatch.setattr(routes, "_graid_activity_offsets_cache", {"ts": 0, "offsets": {}, "invalid_days": []})
+    monkeypatch.setattr(routes, "_fetch_cache", lambda path: activity)
+    monkeypatch.setattr(routes, "_points_get_cycle_id", lambda: 19)
+    monkeypatch.setattr(routes, "_require_login", lambda: ({"id": "1"}, None))
+    monkeypatch.setattr(routes, "_load_json_file", lambda path: {"1": "Player"})
+
+    client = routes.app.test_client()
+    assert client.get("/api/me/badge-progress").get_json()["counts"]["guild_raids"] == 104
+    player = client.get("/api/player/Player/points").get_json()
+    assert player["previous_cycle"]["points"] == 270
+    assert player["current_cycle"]["points"] == 40
+    assert player["both"]["points"] == 310
+    guild = client.get("/api/guild/points").get_json()
+    assert guild["current_cycle"]["players"][0]["points"] == 40
+
+
 def test_guild_ranks_use_tracked_roster_when_snapshot_rank_is_invalid(points_app, tmp_path, monkeypatch):
     routes = points_app
     snapshot = tmp_path / "snapshot.db"
