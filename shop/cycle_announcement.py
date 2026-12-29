@@ -1,7 +1,6 @@
 import json
 import os
 import random
-import re
 import sqlite3
 import sys
 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
@@ -25,10 +24,6 @@ from shop.items import get_item_unfiltered
 
 _ANNOUNCEMENT_ENV = "dev" if DEV_MODE else "prod"
 _MEDAL_BY_RANK = {1: "🥇", 2: "🥈", 3: "🥉"}
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
 
 
 def _discord_headers():
@@ -128,86 +123,21 @@ def _fetch_cycle_points_rows(cycle_id: int) -> list[dict]:
     if cycle_id <= 0:
         return []
 
-    effective_rows = get_cycle_leaderboard_rows(cycle_id)
-    if effective_rows is not None:
-        return [
-            {
-                "uuid": (row.get("uuid") or "").strip().lower(),
-                "username": (row.get("username") or "").strip(),
-                "points": int(row.get("points") or 0),
-                "first_reached_at": None,
-            }
-            for row in effective_rows
-            if int(row.get("points") or 0) > 0
-        ]
-
     if not os.path.isfile(_POINTS_DB):
-        return []
-    try:
-        conn = sqlite3.connect(_POINTS_DB, timeout=10)
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT uuid, MAX(username) AS username, COALESCE(SUM(points), 0) AS points "
-            "FROM esi_points "
-            "WHERE cycle_id = ? "
-            "GROUP BY uuid "
-            "HAVING COALESCE(SUM(points), 0) > 0 ",
-            (cycle_id,),
-        ).fetchall()
-
-        def _safe_player_table(uuid: str) -> str | None:
-            uid = (uuid or "").strip().lower()
-            if not _UUID_RE.match(uid):
-                return None
-            return "player_" + uid.replace("-", "_")
-
-        def _first_reached_timestamp(uuid: str, target_points: int) -> str | None:
-            if target_points <= 0:
-                return None
-            table_name = _safe_player_table(uuid)
-            if not table_name:
-                return None
-            try:
-                history_rows = conn.execute(
-                    f'SELECT points_gained, timestamp FROM "{table_name}" '
-                    "WHERE cycle_id = ? "
-                    "ORDER BY timestamp ASC, record_id ASC",
-                    (cycle_id,),
-                ).fetchall()
-            except sqlite3.Error:
-                return None
-
-            running_total = 0
-            for history_row in history_rows:
-                running_total += int(history_row["points_gained"] or 0)
-                if running_total >= target_points:
-                    timestamp = (history_row["timestamp"] or "").strip()
-                    return timestamp or None
-            return None
-    except sqlite3.Error as exc:
-        print(f"[CYCLE] Failed to read points for cycle {cycle_id}: {exc}", file=sys.stderr)
-        return []
-    out: list[dict] = []
-    for row in rows:
-        uuid = (row["uuid"] or "").strip().lower()
-        points = int(row["points"] or 0)
-        out.append(
-            {
-                "uuid": uuid,
-                "username": (row["username"] or "").strip(),
-                "points": points,
-                "first_reached_at": _first_reached_timestamp(uuid, points),
-            }
-        )
-    conn.close()
-    out.sort(
-        key=lambda row: (
-            -int(row.get("points") or 0),
-            row.get("first_reached_at") or "9999-12-31T23:59:59+00:00",
-            (row.get("username") or "").lower(),
-        )
-    )
-    return out
+        raise RuntimeError("Points database is unavailable")
+    effective_rows = get_cycle_leaderboard_rows(cycle_id, include_quest_rewards=True)
+    if effective_rows is None:
+        raise RuntimeError("Cycle leaderboard is unavailable")
+    return [
+        {
+            "uuid": (row.get("uuid") or "").strip().lower(),
+            "username": (row.get("username") or "").strip(),
+            "points": int(row.get("points") or 0),
+            "first_reached_at": None,
+        }
+        for row in effective_rows
+        if int(row.get("points") or 0) > 0
+    ]
 
 
 def _fetch_cycle_auction_winners(start_iso: str, end_iso: str) -> list[dict]:
@@ -599,7 +529,15 @@ def send_cycle_end_announcement(
             "cycle_id": ended_cycle_id,
             "target_environment": announcement_env,
         }
-    message, stats = _build_cycle_message(ended_cycle_id, target)
+    try:
+        message, stats = _build_cycle_message(ended_cycle_id, target)
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "cycle_id": ended_cycle_id,
+            "target_environment": announcement_env,
+            "error": str(exc),
+        }
     if dry_run:
         return {
             "ok": True,

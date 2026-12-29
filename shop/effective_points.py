@@ -5,7 +5,7 @@ from time import time as _time
 _CACHE_TTL_SECONDS = 60
 _CACHE_MAX_CYCLES = 16
 _cache_lock = threading.Lock()
-_cycle_board_cache: dict[int, tuple[float, list[dict]]] = {}
+_cycle_board_cache: dict[tuple[int, bool], tuple[float, list[dict]]] = {}
 
 _HR_RANKS = {"strategist", "chief", "owner"}
 _NON_HR_RANKS = {"recruit", "recruiter", "captain"}
@@ -13,6 +13,7 @@ _NON_HR_RANKS = {"recruit", "recruiter", "captain"}
 _REQUIRED_ROUTES_FUNCS = (
     "_points_guild_ranks_and_members",
     "_points_graph_graid_ep_by_username",
+    "_points_quest_reward_history",
     "_points_build_leaderboard",
 )
 
@@ -81,14 +82,15 @@ def _normalize_players(players: list[dict]) -> list[dict]:
     return out
 
 
-def get_cycle_leaderboard_rows(cycle_id: int) -> list[dict] | None:
+def get_cycle_leaderboard_rows(cycle_id: int, *, include_quest_rewards: bool = False) -> list[dict] | None:
     cycle_id = int(cycle_id or 0)
     if cycle_id <= 0:
         return []
 
     now = _time()
+    cache_key = (cycle_id, include_quest_rewards)
     with _cache_lock:
-        cached = _cycle_board_cache.get(cycle_id)
+        cached = _cycle_board_cache.get(cache_key)
         if cached and (now - float(cached[0])) < _CACHE_TTL_SECONDS:
             return _copy_rows(cached[1])
 
@@ -106,13 +108,14 @@ def get_cycle_leaderboard_rows(cycle_id: int) -> list[dict] | None:
             {},
             guild_uuids=guild_uuids,
             cycle_graid_ep_by_user=cycle_graid_ep_by_user,
+            quest_rewards=runtime_mod._points_quest_reward_history([cycle_id]) if include_quest_rewards else {},
         )
         rows = _normalize_players((board or {}).get("players") or [])
     except Exception:
         return None
 
     with _cache_lock:
-        _cycle_board_cache[cycle_id] = (now, rows)
+        _cycle_board_cache[cache_key] = (now, rows)
         if len(_cycle_board_cache) > _CACHE_MAX_CYCLES:
             oldest_keys = sorted(
                 _cycle_board_cache.keys(),
@@ -125,6 +128,7 @@ def get_cycle_leaderboard_rows(cycle_id: int) -> list[dict] | None:
 
 
 def get_user_cycle_totals(uuid: str, cycle_id: int) -> dict | None:
+    # Quest rewards are already counted as shop adjustments.
     rows = get_cycle_leaderboard_rows(cycle_id)
     if rows is None:
         return None

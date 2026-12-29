@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import sys
@@ -51,7 +52,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-
+    # Load the shared leaderboard calculation for standalone runs.
+    importlib.import_module("routes")
     result = send_cycle_end_announcement(
         ended_cycle_id=args.cycle,
         respect_sent=bool(args.respect_sent),

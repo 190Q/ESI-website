@@ -1,5 +1,7 @@
 import importlib
+import json
 import sqlite3
+import sys
 from contextlib import closing
 from unittest import mock
 
@@ -7,7 +9,7 @@ import pytest
 
 import config
 from quests import service as quest_service
-from shop import admin, effective_points, ep_balance
+from shop import admin, cycle_announcement, effective_points, ep_balance
 
 
 PLAYER_UUID = "11111111-1111-1111-1111-111111111111"
@@ -86,6 +88,7 @@ def points_app(tmp_path, monkeypatch):
             )
 
     monkeypatch.setattr(routes, "_POINTS_DB", str(db))
+    monkeypatch.setattr(cycle_announcement, "_POINTS_DB", str(db))
     monkeypatch.setattr(routes, "_points_get_cycle_id", lambda: 17)
     monkeypatch.setattr(routes, "_get_latest_api_db", lambda: None)
     monkeypatch.setattr(routes, "_TRACKED_GUILD_JSON", str(tmp_path / "missing-tracked.json"))
@@ -243,6 +246,7 @@ def test_graph_recovered_raids_keep_rank_aware_classification(points_app, rank, 
 
 def test_quest_rewards_appear_in_both_panels_without_changing_shop_balance(points_app, tmp_path, monkeypatch):
     routes = points_app
+    monkeypatch.setattr(effective_points, "_resolve_points_runtime_module", lambda: routes)
     quest_only_uuid = "22222222-2222-2222-2222-222222222222"
     outsider_uuid = "33333333-3333-3333-3333-333333333333"
     snapshot = tmp_path / "snapshot.db"
@@ -294,7 +298,7 @@ def test_quest_rewards_appear_in_both_panels_without_changing_shop_balance(point
     grant("previous", PLAYER_UUID, 40, 60, "chief", previous_start)
     grant("current", PLAYER_UUID, 7, 30, "chief", current_start)
     grant("current", PLAYER_UUID, 7, 30, "chief", current_start)
-    grant("only", quest_only_uuid, 50, 0, "captain", current_start)
+    grant("only", quest_only_uuid, 60, 0, "captain", current_start)
     grant("outsider", outsider_uuid, 100, 0, "captain", current_start)
     grant("outside", PLAYER_UUID, 500, 0, "chief", current_end)
     with closing(sqlite3.connect(shop_db)) as conn, conn:
@@ -322,11 +326,30 @@ def test_quest_rewards_appear_in_both_panels_without_changing_shop_balance(point
         assert section["leaderboard_position"] == board_entry["position"]
         assert section["metric_points"]["questsDone"] == 0
 
-    assert [row["points"] for row in guild["current_cycle"]["players"]] == [55, 50]
-    assert quest_only["current_cycle"]["points"] == 50
-    assert quest_only["current_cycle"]["leaderboard_position"] == 2
+    assert [row["points"] for row in guild["current_cycle"]["players"]] == [60, 55]
+    assert player["current_cycle"]["leaderboard_position"] == 2
+    assert quest_only["current_cycle"]["points"] == 60
+    assert quest_only["current_cycle"]["leaderboard_position"] == 1
     assert quest_only["previous_cycle"]["points"] == 0
     assert len([row for row in player["both"]["history"] if row.get("source") == "quest_reward"]) == 4
+
+    monkeypatch.setattr(cycle_announcement, "_uuid_to_discord_map", lambda: {
+        PLAYER_UUID: "1", quest_only_uuid: "2",
+    })
+    monkeypatch.setattr(cycle_announcement, "_fetch_cycle_auction_winners", lambda *args: [])
+    monkeypatch.setattr(cycle_announcement, "_fetch_cycle_winning_auctions", lambda *args: [])
+    monkeypatch.setattr(cycle_announcement, "_fetch_cycle_created_items", lambda *args: [])
+    message, stats = cycle_announcement._build_cycle_message(17, {
+        "ep_emoji": "EP", "citizen_role_id": "3", "flame_role_id": "4", "shop_url": "https://example.com",
+    })
+    assert "> 🥇 <@2> - 60 EP" in message
+    assert "> 🥈 <@1> - 55 EP" in message
+    assert stats["total_ep"] == guild["current_cycle"]["total_points"] == 115
+    assert effective_points.get_user_cycle_totals(PLAYER_UUID, 17)["points"] == 18
+    previous_rows = cycle_announcement._fetch_cycle_points_rows(16)
+    assert [(row["uuid"], row["points"]) for row in previous_rows] == [
+        (row["uuid"], row["points"]) for row in guild["previous_cycle"]["players"]
+    ]
     assert ep_balance.fetch_ep_balance(PLAYER_UUID, points_cycle_id=16, ignore_death_tax=True) == balance_before
 
     graph_board = routes._points_build_leaderboard(
@@ -336,4 +359,38 @@ def test_quest_rewards_appear_in_both_panels_without_changing_shop_balance(point
     )
     graph_entries = [row for row in graph_board["players"] if row["username"].lower() == "questonly"]
     assert len(graph_entries) == 1
-    assert (graph_entries[0]["uuid"], graph_entries[0]["points"]) == (quest_only_uuid, 60)
+    assert (graph_entries[0]["uuid"], graph_entries[0]["points"]) == (quest_only_uuid, 70)
+
+
+def test_cycle_announcement_does_not_post_an_incomplete_leaderboard(points_app, monkeypatch):
+    monkeypatch.setattr(cycle_announcement, "_uuid_to_discord_map", dict)
+    monkeypatch.setattr(cycle_announcement, "get_cycle_leaderboard_rows", lambda *args, **kwargs: None)
+    post = mock.Mock()
+    monkeypatch.setattr(cycle_announcement, "_post_announcement", post)
+
+    result = cycle_announcement.send_cycle_end_announcement(17, respect_sent=False)
+    assert result["ok"] is False
+    assert result["error"] == "Cycle leaderboard is unavailable"
+    post.assert_not_called()
+
+
+def test_manual_cycle_announcement_loads_shared_runtime(points_app, tmp_path, monkeypatch, capsys):
+    from scripts import send_cycle_announcement
+
+    monkeypatch.delitem(sys.modules, "routes", raising=False)
+    monkeypatch.setattr(points_app, "_SHOP_DB", str(tmp_path / "missing-shop.db"))
+    monkeypatch.setattr(cycle_announcement, "_SHOP_DB", str(tmp_path / "missing-shop.db"))
+    monkeypatch.setattr(cycle_announcement, "_uuid_to_discord_map", lambda: {})
+
+    def load_runtime(name):
+        assert name == "routes"
+        monkeypatch.setitem(sys.modules, name, points_app)
+        return points_app
+
+    monkeypatch.setattr(send_cycle_announcement.importlib, "import_module", load_runtime)
+    monkeypatch.setattr(sys, "argv", ["send_cycle_announcement.py", "--cycle", "17", "--dry-run"])
+
+    assert send_cycle_announcement.main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["dry_run"] is True
+    assert "> 🥇 `Player` - 18 " in result["announcement_text"]
