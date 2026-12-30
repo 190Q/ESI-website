@@ -184,25 +184,26 @@ def _visibility_settings(payload: dict, existing: dict | None) -> tuple[str | No
 def _eligibility_context(quests, user_roles, mc_uuid, mc_username, join_dates_loader):
     tags = build_user_tags(user_roles)
     joined = None
-    if tags and mc_uuid and mc_username and join_dates_loader and any(
-        quest.get("joined_from") or quest.get("joined_to") for quest in quests
+    if mc_uuid and mc_username and join_dates_loader and any(
+        (tags and (quest.get("joined_from") or quest.get("joined_to")))
+        or (quest.get("cadence") == "monthly" and quest.get("verification") == "tracked")
+        for quest in quests
     ):
         dates = join_dates_loader()
         joined = _parse_iso(dates.get(mc_username.strip().lower()))
-        if joined:
-            joined = joined.astimezone(_tz.utc).date().isoformat()
     return tags, joined
 
 
 def _quest_visible(quest, tags, joined):
     ranks = _loads_tags(quest.get("visible_to_ranks"))
     joined_from, joined_to = quest.get("joined_from"), quest.get("joined_to")
+    joined_day = joined.astimezone(_tz.utc).date().isoformat() if joined else None
     if (ranks or joined_from or joined_to) and not tags:
         return False
     if ranks and not _is_visible({"visible_to_ranks": ranks}, tags):
         return False
     if (joined_from or joined_to) and (
-        not joined or (joined_from and joined < joined_from) or (joined_to and joined > joined_to)
+        not joined_day or (joined_from and joined_day < joined_from) or (joined_to and joined_day > joined_to)
     ):
         return False
     return True
@@ -350,14 +351,22 @@ def _snapshot_time(stat) -> str:
     return _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
 
 
-def _starting_snapshot(files, start, read):
+def _starting_snapshot(files, start, read, *, at_or_after=False):
     start_index = _snapshot_index(files, start)
     if start_index is None:
         return None, None, None
+    if at_or_after and start:
+        while start_index > 0:
+            try:
+                if files[start_index - 1].stat().st_mtime < start.timestamp():
+                    break
+            except OSError:
+                pass
+            start_index -= 1
     for index in range(start_index, len(files)):
         try:
             stat = files[index].stat()
-            if index != start_index and start and stat.st_mtime < start.timestamp():
+            if start and stat.st_mtime < start.timestamp() and (at_or_after or index != start_index):
                 continue
             value = read(files[index], stat)
         except (sqlite3.Error, OSError):
@@ -384,13 +393,13 @@ def _read_metric_snapshot(path: Path, uuid: str, col: str) -> int | None:
         return None
 
 
-def _metric_progress_values(uuid: str, metric_key: str, start: _dt | None):
+def _metric_progress_values(uuid: str, metric_key: str, start: _dt | None, *, at_or_after=False):
     col = (_METRIC_COLUMNS.get(metric_key) or (None, None))[0]
     if not col or not uuid or metric_key in _GUILD_RAID_COLUMNS:
         return None, None, False, None, None
     files = _snapshot_files()
     index, start_val, tracking_since = _starting_snapshot(
-        files, start, lambda path, stat: _read_metric_snapshot(path, uuid, col),
+        files, start, lambda path, stat: _read_metric_snapshot(path, uuid, col), at_or_after=at_or_after,
     )
     if index is None:
         return None, None, False, None, None
@@ -451,13 +460,14 @@ def _read_guild_raid_snapshot(path: str, uuid: str, modified: int, size: int):
         return None
 
 
-def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
+def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None, *, at_or_after=False):
     if not uuid or start is None:
         return None, None, False, None
     files = _snapshot_files()
     start_index, _, tracking_since = _starting_snapshot(
         files, start,
         lambda path, stat: _read_guild_raid_snapshot(str(path), uuid.lower(), stat.st_mtime_ns, stat.st_size),
+        at_or_after=at_or_after,
     )
     if start_index is None:
         return None, None, False, None
@@ -532,20 +542,30 @@ def _player_rank(uuid: str) -> str:
         return ""
 
 
-def _progress_for_quest(quest: dict, uuid: str) -> dict:
+def _quest_tracking_start(quest: dict, joined: _dt | None):
+    start = _parse_iso(quest.get("starts_at"))
+    joined_during_cycle = bool(quest.get("cadence") == "monthly" and joined and start and joined > start)
+    return (joined if joined_during_cycle else start), joined_during_cycle
+
+
+def _progress_for_quest(quest: dict, uuid: str, joined: _dt | None = None) -> dict:
     if quest.get("verification") != "tracked":
         return {"available": False, "current": 0, "target": 0, "ratio": 0, "complete": False}
     metric = quest.get("metric_key") or ""
     target = int(quest.get("metric_target") or 0)
-    start = _parse_iso(quest.get("starts_at"))
+    start, joined_during_cycle = _quest_tracking_start(quest, joined)
     tracking_since = None
     tracking_until = None
     if metric in _GUILD_RAID_COLUMNS:
         if start is None and quest.get("cadence") == "static":
             start = _parse_iso(quest.get("created_at"))
-        start_val, end_val, reliable, tracking_since = _guild_raid_progress_values(uuid, metric, start)
+        start_val, end_val, reliable, tracking_since = _guild_raid_progress_values(
+            uuid, metric, start, at_or_after=joined_during_cycle,
+        )
     else:
-        start_val, end_val, reliable, tracking_since, tracking_until = _metric_progress_values(uuid, metric, start)
+        start_val, end_val, reliable, tracking_since, tracking_until = _metric_progress_values(
+            uuid, metric, start, at_or_after=joined_during_cycle,
+        )
     if not reliable:
         progress = {
             "available": False,
@@ -884,7 +904,7 @@ def get_player_board(discord_id: str, user_roles=None, join_dates_loader=None) -
         completed_once = _completed_in_window(q_claims, q)
         progress = None
         if pub["verification"] == "tracked" and mc_uuid:
-            progress = _progress_for_quest(q, mc_uuid)
+            progress = _progress_for_quest(q, mc_uuid, joined)
         can_claim = False
         block_reason = None
         if not mc_uuid:
@@ -998,7 +1018,7 @@ def submit_claim(
 
         progress = None
         if quest["verification"] == "tracked":
-            progress = _progress_for_quest(quest, mc_uuid)
+            progress = _progress_for_quest(quest, mc_uuid, joined)
             if not progress.get("complete"):
                 raise QuestError("Quest progress is incomplete", 409)
         else:
@@ -1011,6 +1031,7 @@ def submit_claim(
         converted = le_amount * ep_per_le
         claim_id = str(_uuid_mod.uuid4())
         now = now_dt.isoformat()
+        _, joined_during_cycle = _quest_tracking_start(quest, joined)
         claim = {
             "id": claim_id,
             "quest_id": quest_id,
@@ -1027,7 +1048,8 @@ def submit_claim(
             "progress_metric_key": quest.get("metric_key") if progress else None,
             "progress_target": (progress or {}).get("target"),
             "progress_started_at": (
-                (progress or {}).get("tracking_since") or quest.get("starts_at") or (
+                (progress or {}).get("tracking_since") or (joined.isoformat() if joined_during_cycle else None)
+                or quest.get("starts_at") or (
                     quest.get("created_at") if quest.get("metric_key") in _GUILD_RAID_COLUMNS else None
                 )
             ) if progress else None,

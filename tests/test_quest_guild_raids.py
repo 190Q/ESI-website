@@ -162,6 +162,91 @@ class GuildRaidQuestTests(unittest.TestCase):
                 self.assertTrue(progress["available"])
                 self.assertEqual(progress["current"], expected)
 
+    def test_monthly_progress_and_claims_start_at_guild_join(self):
+        self.snapshot("2026-12-01T13:59:00", 10, 2, 3, 3, 2, wars=200, normal_raids=20)
+        self.snapshot("2026-12-07T09:59:00", 100, 2, 3, 90, 5, wars=800, normal_raids=200)
+        self.snapshot("2026-12-07T10:00:00", 105, 2, 3, 95, 5, wars=820, normal_raids=205)
+        self.snapshot("2026-12-07T10:01:00", 120, 2, 3, 110, 5, wars=900, normal_raids=220)
+        self.snapshot("2026-12-09T17:00:00", 155, 2, 3, 145, 5, wars=1000, normal_raids=270)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 10, tzinfo=UTC)
+
+        join_time = "2026-12-07T10:00:00+00:00"
+        with patch.object(service, "_dt", Clock), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")), \
+             patch.object(service, "_send_quest_card"):
+            quests = {}
+            for title, metric, target in (
+                ("Wars", "wars", 100), ("Raids", "raids_total", 50), ("Guild raids", "guild_raids_total", 50),
+            ):
+                quest = service.admin_upsert_quest({
+                    "title": title, "cadence": "monthly", "metric_key": metric, "metric_target": target,
+                }, "Manager")["quest"]
+                service.admin_set_quest_active(quest["id"], "active", "Manager")
+                quests[title] = quest
+
+            weekly = service.admin_upsert_quest({
+                "title": "Weekly wars", "cadence": "weekly", "metric_key": "wars", "metric_target": 20,
+            }, "Manager")["quest"]
+            service.admin_set_quest_active(weekly["id"], "active", "Manager")
+            loader = lambda: {"player": join_time}
+            board = {q["title"]: q for q in service.get_player_board("123", join_dates_loader=loader)["quests"]}
+            self.assertEqual(board["Weekly wars"]["progress"]["start"], 900)
+            partial = service.get_player_board(
+                "456", join_dates_loader=lambda: {"player": "2026-12-07T09:59:30Z"},
+            )
+            partial_wars = next(q for q in partial["quests"] if q["title"] == "Wars")
+            self.assertEqual(partial_wars["progress"]["start"], 820)
+            self.assertEqual(partial_wars["progress"]["tracking_since"], join_time)
+            for title, start, end in (("Wars", 820, 1000), ("Raids", 205, 270), ("Guild raids", 105, 155)):
+                with self.subTest(quest=title):
+                    quest = board[title]
+                    self.assertEqual((quest["progress"]["start"], quest["progress"]["end"]), (start, end))
+                    self.assertTrue(quest["can_claim"])
+                    self.assertEqual(quest["starts_at"], "2026-12-01T14:00:00+00:00")
+                    claim = service.submit_claim("123", quests[title]["id"], "ep_le", join_dates_loader=loader)["claim"]
+                    self.assertEqual((claim["progress_start"], claim["progress_end"]), (start, end))
+                    self.assertEqual(claim["progress_started_at"], join_time)
+
+            established = service.get_player_board(
+                "456", join_dates_loader=lambda: {"player": "2026-11-20T10:00:00Z"},
+            )
+            wars = next(q for q in established["quests"] if q["title"] == "Wars")
+            self.assertEqual(wars["progress"]["start"], 200)
+            no_join_date = service.get_player_board("456", join_dates_loader=dict)
+            wars = next(q for q in no_join_date["quests"] if q["title"] == "Wars")
+            self.assertEqual(wars["progress"]["start"], 200)
+
+    def test_monthly_progress_requires_a_post_join_snapshot(self):
+        self.snapshot("2026-12-01T13:59:00", 20, 2, 3, 10, 5, wars=100)
+        self.snapshot("2026-12-07T09:59:00", 40, 2, 3, 30, 5, wars=300)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 10, tzinfo=UTC)
+
+        with patch.object(service, "_dt", Clock), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")):
+            quests = []
+            for title, metric in (("Wars", "wars"), ("Guild raids", "guild_raids_total")):
+                quest = service.admin_upsert_quest({
+                    "title": title, "cadence": "monthly", "metric_key": metric, "metric_target": 100,
+                }, "Manager")["quest"]
+                service.admin_set_quest_active(quest["id"], "active", "Manager")
+                quests.append(quest)
+            loader = lambda: {"player": "2026-12-07T10:00:00Z"}
+            board = service.get_player_board("123", join_dates_loader=loader)["quests"]
+            for item in board:
+                self.assertFalse(item["progress"]["available"])
+                self.assertFalse(item["can_claim"])
+            for quest in quests:
+                with self.assertRaises(service.QuestError):
+                    service.submit_claim("123", quest["id"], "ep_le", join_dates_loader=loader)
+
     def test_missing_player_at_cycle_start_uses_first_later_snapshot(self):
         self.snapshot("2026-12-01T13:45:00", 0, 0, 0, 0, 0, wars=0)
         self.snapshot("2026-12-01T13:59:00", 0, 0, 0, 0, 0, present=False)
