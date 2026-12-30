@@ -250,6 +250,7 @@ class GuildRaidQuestTests(unittest.TestCase):
     def test_missing_player_at_cycle_start_uses_first_later_snapshot(self):
         self.snapshot("2026-12-01T13:45:00", 0, 0, 0, 0, 0, wars=0)
         self.snapshot("2026-12-01T13:59:00", 0, 0, 0, 0, 0, present=False)
+        self.snapshot("2026-12-08T14:00:00", 0, 0, 0, 0, 0, present=False)
         self.snapshot("2026-12-14T23:59:00", 39, 2, 3, 30, 4, wars=70, normal_raids=196)
         self.snapshot("2026-12-29T17:34:00", 63, 2, 3, 54, 4, wars=587, normal_raids=228)
 
@@ -269,22 +270,111 @@ class GuildRaidQuestTests(unittest.TestCase):
                 }, "Manager")["quest"]
                 service.admin_set_quest_active(quest["id"], "active", "Manager")
                 quests.append(quest)
-            board = {quest["title"]: quest for quest in service.get_player_board("123")["quests"]}
-            self.assertEqual((board["Wars"]["progress"]["current"], board["Wars"]["can_claim"]), (517, True))
-            self.assertEqual((board["Guild raids"]["progress"]["current"], board["Guild raids"]["can_claim"]),
-                             (24, False))
-            for quest in board.values():
-                self.assertEqual(quest["progress"]["tracking_since"], "2026-12-14T23:59:00+00:00")
-            claim = service.submit_claim("123", quests[0]["id"], "ep_le")["claim"]
+            loader = lambda: {"player": "2026-12-07T10:00:00Z"}
+            for join_dates_loader in (None, loader):
+                board = {
+                    quest["title"]: quest
+                    for quest in service.get_player_board("123", join_dates_loader=join_dates_loader)["quests"]
+                }
+                self.assertEqual((board["Wars"]["progress"]["current"], board["Wars"]["can_claim"]), (517, True))
+                self.assertEqual((board["Guild raids"]["progress"]["current"], board["Guild raids"]["can_claim"]),
+                                 (24, False))
+                for quest in board.values():
+                    self.assertEqual(quest["progress"]["tracking_since"], "2026-12-14T23:59:00+00:00")
+            claim = service.submit_claim("123", quests[0]["id"], "ep_le", join_dates_loader=loader)["claim"]
             self.assertEqual((claim["progress_start"], claim["progress_end"], claim["progress_delta"]), (70, 587, 517))
             self.assertEqual(claim["progress_started_at"], "2026-12-14T23:59:00+00:00")
             with self.assertRaises(service.QuestError):
-                service.submit_claim("123", quests[1]["id"], "ep_le")
+                service.submit_claim("123", quests[1]["id"], "ep_le", join_dates_loader=loader)
 
             self.snapshot("2026-12-29T17:40:00", 89, 2, 3, 80, 4, wars=587, normal_raids=254)
-            claim = service.submit_claim("123", quests[1]["id"], "ep_le")["claim"]
+            claim = service.submit_claim("123", quests[1]["id"], "ep_le", join_dates_loader=loader)["claim"]
             self.assertEqual((claim["progress_start"], claim["progress_end"], claim["progress_delta"]), (39, 89, 50))
             self.assertEqual(claim["progress_started_at"], "2026-12-14T23:59:00+00:00")
+
+    def test_monthly_progress_skips_missing_metric_until_api_data_appears(self):
+        self.snapshot("2026-12-08T14:00:00", 0, 0, 0, 0, 0, wars=None)
+        self.snapshot("2026-12-14T23:59:00", 0, 0, 0, 0, 0, wars=70)
+        self.snapshot("2026-12-29T17:34:00", 0, 0, 0, 0, 0, wars=200)
+        quest = {
+            "verification": "tracked", "metric_key": "wars", "metric_target": 100,
+            "cadence": "monthly", "starts_at": "2026-12-01T14:00:00+00:00",
+        }
+        joined = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+        progress = service._progress_for_quest(quest, "player-a", joined)
+        self.assertEqual((progress["available"], progress["start"], progress["current"]), (True, 70, 130))
+        self.assertEqual(progress["tracking_since"], "2026-12-14T23:59:00+00:00")
+
+    def test_progress_uses_first_available_snapshot_after_start(self):
+        self.snapshot("2026-12-01T13:59:00", 0, 0, 0, 0, 0, present=False)
+        self.snapshot("2026-12-01T14:00:20", 70, 0, 0, 0, 0, wars=70)
+        self.snapshot("2026-12-01T14:01:40", 100, 0, 0, 0, 0, wars=100)
+        self.snapshot("2026-12-29T17:34:00", 200, 0, 0, 0, 0, wars=200)
+        joined = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
+        for cadence in ("weekly", "monthly", "static"):
+            for metric in ("wars", "guild_raids_total"):
+                with self.subTest(cadence=cadence, metric=metric):
+                    quest = {
+                        "verification": "tracked", "metric_key": metric, "metric_target": 100,
+                        "cadence": cadence, "starts_at": "2026-12-01T14:00:00+00:00",
+                    }
+                    progress = service._progress_for_quest(quest, "player-a", joined)
+                    self.assertEqual((progress["start"], progress["current"]), (70, 130))
+                    self.assertEqual(progress["tracking_since"], "2026-12-01T14:00:20+00:00")
+
+    def test_weekly_and_static_quests_use_first_available_post_join_data(self):
+        self.snapshot("2026-12-07T13:59:00", 40, 0, 0, 0, 0, wars=400)
+        self.snapshot("2026-12-08T09:59:00", 100, 0, 0, 0, 0, wars=800)
+        self.snapshot("2026-12-08T10:05:00", 0, 0, 0, 0, 0, present=False)
+        self.snapshot("2026-12-09T00:00:00", 105, 0, 0, 0, 0, wars=820)
+        self.snapshot("2026-12-11T12:00:00", 155, 0, 0, 0, 0, wars=1000)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 12, tzinfo=UTC)
+
+        loader = lambda: {"player": "2026-12-08T10:00:00Z"}
+        with patch.object(service, "_dt", Clock), \
+             patch.object(service, "_ISO", return_value=START.isoformat()), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")), \
+             patch.object(service, "_send_quest_card"):
+            quests = {}
+            for cadence in ("weekly", "static"):
+                for metric, target in (("wars", 100), ("guild_raids_total", 50)):
+                    title = f"{cadence} {metric}"
+                    quest = service.admin_upsert_quest({
+                        "title": title, "cadence": cadence, "metric_key": metric, "metric_target": target,
+                    }, "Manager")["quest"]
+                    service.admin_set_quest_active(quest["id"], "active", "Manager")
+                    quests[title] = quest
+            board = {
+                quest["title"]: quest for quest in service.get_player_board("123", join_dates_loader=loader)["quests"]
+            }
+            for title, quest in quests.items():
+                start, end = (820, 1000) if title.endswith("wars") else (105, 155)
+                progress = board[title]["progress"]
+                self.assertEqual((progress["start"], progress["end"]), (start, end))
+                self.assertEqual(progress["tracking_since"], "2026-12-09T00:00:00+00:00")
+                self.assertTrue(board[title]["can_claim"])
+                claim = service.submit_claim("123", quest["id"], "ep_le", join_dates_loader=loader)["claim"]
+                self.assertEqual((claim["progress_start"], claim["progress_end"]), (start, end))
+                self.assertEqual(claim["progress_started_at"], progress["tracking_since"])
+
+    def test_static_ordinary_metric_without_schedule_tracks_from_creation(self):
+        self.snapshot("2026-12-07T14:00:00", 0, 0, 0, 0, 0, wars=70)
+        self.snapshot("2026-12-08T14:00:00", 0, 0, 0, 0, 0, wars=200)
+        with patch.object(service, "_ISO", return_value=START.isoformat()), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")), \
+             patch.object(service, "_send_quest_card"):
+            quest = service.admin_upsert_quest({
+                "title": "Static wars", "cadence": "static", "metric_key": "wars", "metric_target": 100,
+            }, "Manager")["quest"]
+            service.admin_set_quest_active(quest["id"], "active", "Manager")
+            board = service.get_player_board("123")["quests"][0]
+            self.assertEqual((board["progress"]["start"], board["progress"]["current"]), (70, 130))
+            claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
+            self.assertEqual(claim["progress_started_at"], START.isoformat())
 
     def test_incomplete_latest_snapshot_uses_last_available_ordinary_metrics(self):
         self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, wars=70, normal_raids=196)

@@ -186,7 +186,7 @@ def _eligibility_context(quests, user_roles, mc_uuid, mc_username, join_dates_lo
     joined = None
     if mc_uuid and mc_username and join_dates_loader and any(
         (tags and (quest.get("joined_from") or quest.get("joined_to")))
-        or (quest.get("cadence") == "monthly" and quest.get("verification") == "tracked")
+        or quest.get("verification") == "tracked"
         for quest in quests
     ):
         dates = join_dates_loader()
@@ -355,7 +355,7 @@ def _starting_snapshot(files, start, read, *, at_or_after=False):
     start_index = _snapshot_index(files, start)
     if start_index is None:
         return None, None, None
-    if at_or_after and start:
+    if start:
         while start_index > 0:
             try:
                 if files[start_index - 1].stat().st_mtime < start.timestamp():
@@ -399,7 +399,8 @@ def _metric_progress_values(uuid: str, metric_key: str, start: _dt | None, *, at
         return None, None, False, None, None
     files = _snapshot_files()
     index, start_val, tracking_since = _starting_snapshot(
-        files, start, lambda path, stat: _read_metric_snapshot(path, uuid, col), at_or_after=at_or_after,
+        files, start, lambda path, stat: _read_metric_snapshot(path, uuid, col),
+        at_or_after=at_or_after,
     )
     if index is None:
         return None, None, False, None, None
@@ -544,8 +545,10 @@ def _player_rank(uuid: str) -> str:
 
 def _quest_tracking_start(quest: dict, joined: _dt | None):
     start = _parse_iso(quest.get("starts_at"))
-    joined_during_cycle = bool(quest.get("cadence") == "monthly" and joined and start and joined > start)
-    return (joined if joined_during_cycle else start), joined_during_cycle
+    if start is None and quest.get("cadence") == "static":
+        start = _parse_iso(quest.get("created_at"))
+    joined_after_start = bool(joined and start and joined > start)
+    return (joined if joined_after_start else start), joined_after_start
 
 
 def _progress_for_quest(quest: dict, uuid: str, joined: _dt | None = None) -> dict:
@@ -553,18 +556,16 @@ def _progress_for_quest(quest: dict, uuid: str, joined: _dt | None = None) -> di
         return {"available": False, "current": 0, "target": 0, "ratio": 0, "complete": False}
     metric = quest.get("metric_key") or ""
     target = int(quest.get("metric_target") or 0)
-    start, joined_during_cycle = _quest_tracking_start(quest, joined)
+    start, joined_after_start = _quest_tracking_start(quest, joined)
     tracking_since = None
     tracking_until = None
     if metric in _GUILD_RAID_COLUMNS:
-        if start is None and quest.get("cadence") == "static":
-            start = _parse_iso(quest.get("created_at"))
         start_val, end_val, reliable, tracking_since = _guild_raid_progress_values(
-            uuid, metric, start, at_or_after=joined_during_cycle,
+            uuid, metric, start, at_or_after=joined_after_start,
         )
     else:
         start_val, end_val, reliable, tracking_since, tracking_until = _metric_progress_values(
-            uuid, metric, start, at_or_after=joined_during_cycle,
+            uuid, metric, start, at_or_after=joined_after_start,
         )
     if not reliable:
         progress = {
@@ -1031,7 +1032,7 @@ def submit_claim(
         converted = le_amount * ep_per_le
         claim_id = str(_uuid_mod.uuid4())
         now = now_dt.isoformat()
-        _, joined_during_cycle = _quest_tracking_start(quest, joined)
+        _, joined_after_start = _quest_tracking_start(quest, joined)
         claim = {
             "id": claim_id,
             "quest_id": quest_id,
@@ -1048,9 +1049,9 @@ def submit_claim(
             "progress_metric_key": quest.get("metric_key") if progress else None,
             "progress_target": (progress or {}).get("target"),
             "progress_started_at": (
-                (progress or {}).get("tracking_since") or (joined.isoformat() if joined_during_cycle else None)
+                (progress or {}).get("tracking_since") or (joined.isoformat() if joined_after_start else None)
                 or quest.get("starts_at") or (
-                    quest.get("created_at") if quest.get("metric_key") in _GUILD_RAID_COLUMNS else None
+                    quest.get("created_at") if quest.get("cadence") == "static" else None
                 )
             ) if progress else None,
             "base_ep": base_ep,
