@@ -735,6 +735,45 @@ class QuestServiceTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 404)
                 self.assertEqual(response.headers["X-Frame-Options"], "DENY")
 
+    def test_gateway_upload_accepts_large_proof_with_spaces_in_filename(self):
+        import threading
+
+        from werkzeug.serving import make_server
+
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
+            import main
+        user = {"id": "123", "roles": []}
+        contents = b"x" * 1541763
+        with patch.object(routes, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(routes, "DEV_MODE", True), \
+             patch.object(routes, "_require_login", return_value=(user, None)), \
+             patch.object(main, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(main, "_HAS_BAN", False), \
+             patch.object(main, "_record_request", None), \
+             patch.object(main, "_ensure_session_cookie", None):
+            server = make_server("127.0.0.1", 0, routes.app)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch.object(main, "ROUTES_URL", f"http://127.0.0.1:{server.server_port}"):
+                    client = main.app.test_client()
+                    with closing(client.post(
+                        "/api/upload",
+                        data={"file": (io.BytesIO(contents), "Screenshot 2026-12-17 144701.jpeg")},
+                        content_type="multipart/form-data",
+                    )) as uploaded:
+                        self.assertEqual(uploaded.status_code, 200)
+                        url = uploaded.get_json()["url"]
+                        self.assertTrue(url.endswith("_Screenshot_2026-12-17_144701.jpeg"))
+                    with closing(client.get(url)) as response:
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.data, contents)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_queued_uploaded_proof_preview_permissions_and_headers(self):
         with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
             routes = importlib.import_module("routes")

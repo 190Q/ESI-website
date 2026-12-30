@@ -368,14 +368,16 @@
   function uploadProof(file) {
     if (!file) return Promise.resolve('');
     var form = new FormData();
-    form.append('file', file);
-    return fetch('/api/upload', { method: 'POST', credentials: 'same-origin', body: form })
-      .then(function (response) {
-        return response.json().then(function (data) {
-          if (!response.ok || !data.url) throw new Error(data.error || 'Proof upload failed');
-          return data.url;
-        });
-      });
+    form.append('file', file, file.name.replace(/[^\w.-]/g, '_'));
+    return request('/api/upload', { method: 'POST', body: form }).then(function (result) {
+      var data = result.data || {};
+      if (!result.ok || !data.url) {
+        throw new Error(data.error || (result.status === 413
+          ? 'Proof upload was rejected because it is too large.'
+          : 'Proof upload failed (HTTP ' + result.status + ').'));
+      }
+      return data.url;
+    });
   }
 
   function openClaimModal(quest) {

@@ -870,6 +870,51 @@ class QuestBrowserTests(unittest.TestCase):
                             data["proof_note"] == "Pasted proof" for _, path, data in self.calls))
         self.assertEqual(self.errors, [])
 
+    def test_proof_upload_with_spaces_and_non_json_error(self):
+        page = self.page
+        self.quest.update(can_claim=True)
+        page.evaluate("""() => {
+            window.showToast = (message, type) => { window.questToast = {message, type}; };
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        page.locator("[data-quest-claim=first]").click()
+        page.locator("#questProofFile").set_input_files({
+            "name": "Screenshot 2026-12-17 144701.jpeg",
+            "mimeType": "image/jpeg",
+            "buffer": b"x" * 1541763,
+        })
+        uploads = []
+
+        def upload(route):
+            uploads.append(route.request.post_data_buffer)
+            if len(uploads) == 1:
+                route.fulfill(status=413, content_type="text/html", body="<h1>Request too large</h1>")
+            else:
+                route.fulfill(content_type="application/json", body=json.dumps({
+                    "url": "/uploads/0123456789abcdef_Screenshot_2026-12-17_144701.jpeg",
+                }))
+
+        page.route("**/api/upload", upload)
+        page.locator("#questClaimForm [type=submit]").click()
+        page.wait_for_function("window.questToast?.type === 'warn'")
+        self.assertEqual(page.evaluate("window.questToast.message"), "Proof upload was rejected because it is too large.")
+        self.assertTrue(page.locator("#questClaimForm [type=submit]").is_enabled())
+        self.assertEqual(page.locator("#questProofFileName").inner_text(), "Screenshot 2026-12-17 144701.jpeg")
+        self.assertFalse(any(path == "/api/quests/first/claim" for _, path, _ in self.calls))
+        page.locator("#questClaimForm [type=submit]").click()
+        page.locator("#questClaimBackdrop.open").wait_for(state="hidden")
+        self.assertEqual(len(uploads), 2)
+        self.assertIn(b'filename="Screenshot_2026-12-17_144701.jpeg"', uploads[0])
+        self.assertIn(b'filename="Screenshot_2026-12-17_144701.jpeg"', uploads[1])
+        self.assertTrue(any(path == "/api/quests/first/claim" and
+                            data["proof_url"] == "/uploads/0123456789abcdef_Screenshot_2026-12-17_144701.jpeg"
+                            for _, path, data in self.calls))
+        self.assertEqual(self.errors, [])
+
     def test_board_filters_claim_controls_and_loading_shell(self):
         page = self.page
         self.quest.update(can_claim=True, all_ep_total=100,
