@@ -786,6 +786,55 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertGreaterEqual(sum(path == "/api/quests/me" for _, path, _ in self.calls), 2)
         self.assertEqual(self.errors, [])
 
+    def test_tracking_refreshes_in_open_details_and_on_return(self):
+        page = self.page
+        self.quest.update(
+            verification="tracked", metric_label="Wars", metric_target=100,
+            can_claim=False, block_reason="Progress incomplete.",
+            progress={"available": False, "current": 0, "target": 100, "ratio": 0, "complete": False},
+        )
+        page.evaluate("""() => {
+            const timeout = window.setTimeout;
+            window.setTimeout = function (callback, delay) {
+                if (delay === 300000) window.questRefreshNow = callback;
+                return timeout.apply(this, arguments);
+            };
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        page.locator("[data-quest-view=first]").click()
+        self.assertIn("Tracking data is not available yet.", page.locator(".quest-art-modal").inner_text())
+        page.locator(".quest-art-preview summary").click()
+
+        self.quest.update(can_claim=True, block_reason=None, progress={
+            "available": True, "current": 110, "target": 100, "ratio": 1, "complete": True,
+            "tracking_until": "2026-12-07T14:05:00+00:00",
+        })
+        page.wait_for_function("typeof window.questRefreshNow === 'function'")
+        page.evaluate("window.questRefreshNow()")
+        page.wait_for_function("document.querySelector('.quest-art-modal .quest-progress-head strong')?.textContent === '110 / 100'")
+        self.assertIn("Showing tracking data up to 7 Dec 2026, 14:05 UTC.", page.locator(".quest-art-modal").inner_text())
+        self.assertTrue(page.locator(".quest-art-preview").evaluate("el => el.open"))
+        self.assertTrue(page.locator("#questDetailsClaim").is_visible())
+
+        page.locator("#questArtClose").click()
+        page.evaluate("document.querySelector('#panel-quests').classList.remove('active')")
+        page.wait_for_timeout(50)
+        self.quest["progress"]["current"] = 115
+        page.evaluate("document.querySelector('#panel-quests').classList.add('active')")
+        page.wait_for_function("document.querySelector('.quest-progress-head strong')?.textContent === '115 / 100'")
+        page.locator("#questSearch").fill("First")
+        page.locator("#questSearch").focus()
+        self.quest["progress"]["current"] = 116
+        page.evaluate("window.questRefreshNow()")
+        page.wait_for_function("document.querySelector('.quest-progress-head strong')?.textContent === '116 / 100'")
+        self.assertEqual(page.locator("#questSearch").input_value(), "First")
+        self.assertTrue(page.locator("#questSearch").evaluate("el => document.activeElement === el"))
+        self.assertEqual(self.errors, [])
+
     def test_public_board_shows_complete_artwork_with_readable_text(self):
         self.page.evaluate("""() => {
             window.state = {loggedIn: true};

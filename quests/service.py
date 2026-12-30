@@ -346,6 +346,10 @@ def _snapshot_index(files: list[Path], when: _dt | None) -> int | None:
     return chosen if chosen is not None else 0
 
 
+def _snapshot_time(stat) -> str:
+    return _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
+
+
 def _starting_snapshot(files, start, read):
     start_index = _snapshot_index(files, start)
     if start_index is None:
@@ -361,7 +365,7 @@ def _starting_snapshot(files, start, read):
         if value is not None:
             tracking_since = None
             if start and stat.st_mtime > start.timestamp():
-                tracking_since = _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
+                tracking_since = _snapshot_time(stat)
             return index, value, tracking_since
     return None, None, None
 
@@ -383,15 +387,24 @@ def _read_metric_snapshot(path: Path, uuid: str, col: str) -> int | None:
 def _metric_progress_values(uuid: str, metric_key: str, start: _dt | None):
     col = (_METRIC_COLUMNS.get(metric_key) or (None, None))[0]
     if not col or not uuid or metric_key in _GUILD_RAID_COLUMNS:
-        return None, None, False, None
+        return None, None, False, None, None
     files = _snapshot_files()
     index, start_val, tracking_since = _starting_snapshot(
         files, start, lambda path, stat: _read_metric_snapshot(path, uuid, col),
     )
     if index is None:
-        return None, None, False, None
-    end_val = _read_metric_snapshot(files[-1], uuid, col)
-    return start_val, end_val, end_val is not None, tracking_since
+        return None, None, False, None, None
+    for end_index in range(len(files) - 1, index - 1, -1):
+        end_val = _read_metric_snapshot(files[end_index], uuid, col)
+        if end_val is not None:
+            tracking_until = None
+            if end_index != len(files) - 1:
+                try:
+                    tracking_until = _snapshot_time(files[end_index].stat())
+                except OSError:
+                    return start_val, None, False, tracking_since, None
+            return start_val, end_val, True, tracking_since, tracking_until
+    return start_val, None, False, tracking_since, None
 
 
 @lru_cache(maxsize=16384)
@@ -472,7 +485,7 @@ def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
             if value is None:
                 continue
             start_val = value
-            tracking_since = _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
+            tracking_since = _snapshot_time(stat)
         if value_index == 0:
             if value == 0 and all(item is None for item in values[1:]):
                 value = None
@@ -526,12 +539,13 @@ def _progress_for_quest(quest: dict, uuid: str) -> dict:
     target = int(quest.get("metric_target") or 0)
     start = _parse_iso(quest.get("starts_at"))
     tracking_since = None
+    tracking_until = None
     if metric in _GUILD_RAID_COLUMNS:
         if start is None and quest.get("cadence") == "static":
             start = _parse_iso(quest.get("created_at"))
         start_val, end_val, reliable, tracking_since = _guild_raid_progress_values(uuid, metric, start)
     else:
-        start_val, end_val, reliable, tracking_since = _metric_progress_values(uuid, metric, start)
+        start_val, end_val, reliable, tracking_since, tracking_until = _metric_progress_values(uuid, metric, start)
     if not reliable:
         progress = {
             "available": False,
@@ -556,6 +570,8 @@ def _progress_for_quest(quest: dict, uuid: str) -> dict:
         }
     if tracking_since:
         progress["tracking_since"] = tracking_since
+    if tracking_until:
+        progress["tracking_until"] = tracking_until
     return progress
 
 

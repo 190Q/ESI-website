@@ -111,6 +111,8 @@
       (!progress.available ? '<small>Tracking data is not available yet.</small>' : '') +
       (progress.tracking_since ? '<small>Tracking began ' + esc(formatDate(progress.tracking_since)) +
         '; earlier progress is unavailable.</small>' : '') +
+      (progress.tracking_until ? '<small>Showing tracking data up to ' + esc(formatDate(progress.tracking_until)) +
+        '.</small>' : '') +
     '</div>';
   }
 
@@ -177,6 +179,12 @@
   function renderBoard() {
     if (!board) return;
     buildShell();
+    var previousSearch = document.getElementById('questSearch');
+    var searchFocused = previousSearch && document.activeElement === previousSearch;
+    var selectionStart = searchFocused ? previousSearch.selectionStart : null;
+    var selectionEnd = searchFocused ? previousSearch.selectionEnd : null;
+    var previousFilters = document.getElementById('questFilterBar');
+    var filtersOpen = previousFilters && previousFilters.classList.contains('shop-filter-bar--open');
     var tagSet = {};
     (board.quests || []).forEach(function (quest) {
       (quest.tags || []).forEach(function (tag) { tagSet[tag] = true; });
@@ -216,6 +224,15 @@
       }).join('') + '</select></div><button type="button" id="questReset" class="sf-reset-btn">Reset Filters</button></div>';
     var filterBar = document.getElementById('questFilterBar');
     var toggle = document.getElementById('questFilterToggle');
+    if (filtersOpen) {
+      filterBar.classList.add('shop-filter-bar--open');
+      toggle.setAttribute('aria-expanded', 'true');
+    }
+    if (searchFocused) {
+      var searchInput = document.getElementById('questSearch');
+      searchInput.focus({ preventScroll: true });
+      searchInput.setSelectionRange(selectionStart, selectionEnd);
+    }
     toggle.addEventListener('click', function () {
       var open = filterBar.classList.toggle('shop-filter-bar--open');
       toggle.setAttribute('aria-expanded', String(open));
@@ -255,8 +272,8 @@
     (board.quests || []).forEach(function (quest) { dates.push(quest.starts_at, quest.ends_at); });
     var upcoming = dates.map(function (date) { return Date.parse(date || ''); })
       .filter(function (date) { return isFinite(date) && date > now; });
-    if (!upcoming.length) return;
-    var delay = Math.min(2147483647, Math.max(1000, Math.min.apply(null, upcoming) - now + 1000));
+    var delay = upcoming.length ? Math.max(1000, Math.min.apply(null, upcoming) - now + 1000) : 300000;
+    delay = Math.min(300000, delay);
     refreshAfter(delay);
   }
 
@@ -291,6 +308,31 @@
     }
   }
 
+  function refreshOpenArtwork(previousBoard) {
+    var backdrop = document.getElementById('questClaimBackdrop');
+    var modal = backdrop && backdrop.querySelector('.quest-art-modal');
+    if (!modal) return;
+    var id = modal.getAttribute('data-quest-id');
+    var current = (board.quests || []).find(function (quest) { return quest.id === id; });
+    var previous = (previousBoard && previousBoard.quests || []).find(function (quest) { return quest.id === id; });
+    if (!current) { closeClaimModal(); return; }
+    if (JSON.stringify(current) === JSON.stringify(previous) &&
+        JSON.stringify(board.claims) === JSON.stringify(previousBoard && previousBoard.claims)) return;
+    var preview = modal.querySelector('.quest-art-preview');
+    var previewOpen = preview && preview.open;
+    var summaryFocused = preview && document.activeElement === preview.querySelector('summary');
+    var focusedId = modal.contains(document.activeElement) && document.activeElement.id;
+    var scrollTop = modal.scrollTop;
+    openArtwork(current);
+    modal = backdrop.querySelector('.quest-art-modal');
+    preview = modal.querySelector('.quest-art-preview');
+    if (previewOpen) preview.open = true;
+    var focusTarget = summaryFocused ? preview.querySelector('summary') :
+      focusedId ? modal.querySelector('#' + focusedId) : null;
+    if (focusTarget) focusTarget.focus({ preventScroll: true });
+    modal.scrollTop = scrollTop;
+  }
+
   function openArtwork(quest) {
     var backdrop = document.getElementById('questClaimBackdrop');
     if (!backdrop) return;
@@ -316,7 +358,8 @@
     function detail(label, value) {
       return '<div class="quest-detail-item"><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>';
     }
-    backdrop.innerHTML = '<div class="quest-modal quest-art-modal" role="dialog" aria-modal="true" aria-labelledby="questArtTitle">' +
+    backdrop.innerHTML = '<div class="quest-modal quest-art-modal" data-quest-id="' + esc(quest.id) +
+      '" role="dialog" aria-modal="true" aria-labelledby="questArtTitle">' +
       '<button type="button" class="quest-modal-close" id="questArtClose" aria-label="Close">&times;</button>' +
       '<h2 id="questArtTitle">' + esc(quest.title) + '</h2>' +
       '<p class="quest-art-description">' + esc(quest.description || 'No additional instructions.').replace(/\r?\n/g, '<br>') + '</p>' +
@@ -512,9 +555,14 @@
           '<div class="shop-empty">' + esc(result.data.error || 'Quests are only available to guild members.') + '</div>';
         return;
       }
+      var previousBoard = board;
       board = result.data;
+      var changed = !loaded || JSON.stringify(previousBoard) !== JSON.stringify(board);
       loaded = true;
-      renderBoard();
+      if (changed) {
+        renderBoard();
+        refreshOpenArtwork(previousBoard);
+      }
       scheduleCycleRefresh();
     }).catch(function () {
       if (dataUser !== user) return;
@@ -534,7 +582,7 @@
   }
 
   new MutationObserver(function () {
-    if (panel.classList.contains('active')) loadBoard();
+    if (panel.classList.contains('active')) loadBoard(loaded);
   }).observe(panel, { attributes: true, attributeFilter: ['class'] });
 
   window.questsOnLogin = function () {

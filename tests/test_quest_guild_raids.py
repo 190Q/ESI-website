@@ -201,6 +201,48 @@ class GuildRaidQuestTests(unittest.TestCase):
             self.assertEqual((claim["progress_start"], claim["progress_end"], claim["progress_delta"]), (39, 89, 50))
             self.assertEqual(claim["progress_started_at"], "2026-12-14T23:59:00+00:00")
 
+    def test_incomplete_latest_snapshot_uses_last_available_ordinary_metrics(self):
+        self.snapshot("2026-12-07T13:59:00", 20, 2, 3, 10, 5, wars=70, normal_raids=196)
+        self.snapshot("2026-12-07T14:05:00", 24, 2, 3, 14, 5, wars=180, normal_raids=246)
+        self.snapshot("2026-12-07T14:10:00", 0, 0, 0, 0, 0, present=False)
+        for metric, target, expected in (("wars", 100, 110), ("raids_total", 50, 50)):
+            with self.subTest(metric=metric):
+                progress = service._progress_for_quest({
+                    "verification": "tracked", "metric_key": metric, "metric_target": target,
+                    "starts_at": START.isoformat(), "cadence": "monthly",
+                }, "player-a")
+                self.assertEqual((progress["available"], progress["current"], progress["complete"]),
+                                 (True, expected, True))
+                self.assertEqual(progress["tracking_until"], "2026-12-07T14:05:00+00:00")
+        self.assertFalse(self.progress("guild_raids_total")["available"])
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 7, 15, 0, tzinfo=UTC)
+
+        with patch.object(service, "_dt", Clock), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")), \
+             patch.object(service, "_send_quest_card"):
+            quest = service.admin_upsert_quest({
+                "title": "Wars", "cadence": "monthly", "metric_key": "wars", "metric_target": 100,
+            }, "Manager")["quest"]
+            service.admin_set_quest_active(quest["id"], "active", "Manager")
+            board = service.get_player_board("123")["quests"][0]
+            self.assertTrue(board["can_claim"])
+            self.assertEqual(board["progress"]["tracking_until"], "2026-12-07T14:05:00+00:00")
+            claim = service.submit_claim("123", quest["id"], "ep_le")["claim"]
+            self.assertEqual((claim["progress_start"], claim["progress_end"], claim["progress_delta"]),
+                             (70, 180, 110))
+
+        self.snapshot("2026-12-07T14:15:00", 25, 2, 3, 15, 5, wars=185, normal_raids=247)
+        progress = service._progress_for_quest({
+            "verification": "tracked", "metric_key": "wars", "metric_target": 100,
+            "starts_at": START.isoformat(), "cadence": "monthly",
+        }, "player-a")
+        self.assertEqual(progress["current"], 115)
+        self.assertNotIn("tracking_until", progress)
+
     def test_offsets_correct_total_and_block_specific_raids(self):
         self.snapshot("2026-12-07T13:59:00", 100, 10, 10, 30, 10, offset=10)
         self.snapshot("2026-12-07T14:05:00", 154, 10, 10, 32, 10, offset=60)
