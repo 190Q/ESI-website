@@ -129,7 +129,7 @@ def list_bin_items(user_roles: list, discord_id: str,
     user_position = get_user_cycle_position(mc_uuid) if mc_uuid else None
     all_items = get_items(tags=tags, user_position=user_position,
                           include_blocked=is_shop_admin, discord_id=discord_id)
-    bin_items = [i for i in all_items if i.get("type") in ("bin", "donate")]
+    bin_items = [i for i in all_items if i.get("type") in ("bin", "raffle", "donate")]
     balance = fetch_ep_balance(mc_uuid) if mc_uuid else {
         "spendable_clean": 0, "spendable_dirty": 0,
         "clean_ep": 0, "dirty_ep": 0, "total_ep": 0,
@@ -197,9 +197,17 @@ def _check_purchase_limits(conn, uuid, count, total, now):
     if not limits:
         return
     cycle_start, _ = _get_cycle_bounds(_get_cycle_id(now))
+    exclude_prizes = ""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raffle_winners'"
+    ).fetchone():
+        exclude_prizes = (
+            " AND NOT EXISTS (SELECT 1 FROM raffle_winners w "
+            "WHERE w.prize_purchase_id = bin_purchases.purchase_id)"
+        )
     purchased, spent = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(ep_spent), 0) FROM bin_purchases "
-        "WHERE uuid = ? AND status IN ('pending', 'fulfilled') AND purchased_at >= ?",
+        "WHERE uuid = ? AND status IN ('pending', 'fulfilled') AND purchased_at >= ?" + exclude_prizes,
         (uuid, cycle_start.isoformat()),
     ).fetchone()
     max_ep, max_purchases = limits
@@ -252,6 +260,16 @@ def execute_cart_checkout(
     user_roles: list,
     cart_items: list,  # [{item_id, quantity, acknowledged_clean, acknowledged_dirty}]
 ) -> list:
+    from shop.admin import _json_write_lock
+    with _json_write_lock:
+        return _execute_cart_checkout(discord_id, user_roles, cart_items)
+
+
+def _execute_cart_checkout(
+    discord_id: str,
+    user_roles: list,
+    cart_items: list,
+) -> list:
     """Validate and atomically process a multi-item cart checkout.
 
     Returns a list of per-line result dicts on success.
@@ -297,8 +315,8 @@ def execute_cart_checkout(
             raise PurchaseError(f"Item {item_id!r} not found or not visible to your rank", 404)
         if _is_item_creator(item, discord_id):
             raise PurchaseError("You cannot purchase your own item", 403)
-        if item.get("type") != "bin":
-            raise PurchaseError(f"Item {item_id!r} is not a bin item", 400)
+        if item.get("type") not in ("bin", "raffle"):
+            raise PurchaseError(f"Item {item_id!r} is not a purchasable item", 400)
         if not item.get("active", False):
             raise PurchaseError(f"Item {item_id!r} is currently not available", 400)
 
@@ -335,6 +353,7 @@ def execute_cart_checkout(
                 if variant.get("cooldown") is not None
                 else item.get("cooldown")
             )
+
             eff_allow_multi = (
                 isinstance(eff_max_qty, int)
                 and not isinstance(eff_max_qty, bool)
@@ -387,7 +406,7 @@ def execute_cart_checkout(
         for ln in lines
     )
     json_lock = None
-    if multi_variants:
+    if multi_variants or any(ln["item"].get("type") == "raffle" for ln in lines):
         from shop.admin import _json_write_lock
         json_lock = _json_write_lock
         json_lock.acquire()
@@ -400,6 +419,19 @@ def execute_cart_checkout(
         _ensure_quantity_column(conn)
         _ensure_variant_name_column(conn)
         conn.execute("BEGIN IMMEDIATE")
+        now = _dt.now(_tz.utc)
+        now_iso = now.isoformat()
+
+        if any(ln["item"].get("type") == "raffle" for ln in lines):
+            from shop.items import _load_json
+            catalogue = {it.get("id"): it for it in _load_json()}
+            for ln in lines:
+                if ln["item"].get("type") == "raffle":
+                    live_item = catalogue.get(ln["item_id"])
+                    if not live_item or live_item.get("type") != "raffle" or (
+                        live_item.get("winner_count") or 1
+                    ) != (ln["item"].get("winner_count") or 1):
+                        raise PurchaseError("Raffle settings changed; refresh the shop", 409)
 
         _check_purchase_limits(conn, mc_uuid, len(lines), sum(ln["line_total"] for ln in lines), now)
         for ln in lines:
@@ -511,7 +543,7 @@ def execute_cart_checkout(
             qty = ln["qty"]
             vi = ln["variant_index"]
             variant = ln["variant"]
-            status = "pending"
+            status = "fulfilled" if item.get("type") == "raffle" else "pending"
             purchase_id = str(_uuid_mod.uuid4())
 
             # stock decrement
@@ -568,6 +600,13 @@ def execute_cart_checkout(
                 ),
             )
 
+            if item.get("type") == "raffle":
+                from shop.raffle import record_entry
+                try:
+                    record_entry(conn, item, purchase_id, now, variant)
+                except ValueError as exc:
+                    raise PurchaseError(str(exc), 409) from exc
+
             # cooldown (only applicable when qty == 1 — enforced earlier by allow_multi_quantity)
             eff_cooldown = variant.get("cooldown") if variant and variant.get("cooldown") is not None else item.get("cooldown")
             if parse_duration(eff_cooldown) is not None:
@@ -587,6 +626,7 @@ def execute_cart_checkout(
                 "clean_ep_spent":   ln["line_clean"],
                 "dirty_ep_spent":   ln["line_dirty"],
                 "status":           status,
+                "purchase_kind":    "raffle_entry" if item.get("type") == "raffle" else "purchase",
                 "fulfillment_note": item.get("fulfillment_note"),
                 "purchased_at":     now_iso,
             })
@@ -616,17 +656,38 @@ def execute_cart_checkout(
 
     _reload_items()
 
-    # Notify each item's creator (if any) of the direct sale.
-    for ln in lines:
-        _notify_creator_of_sale(
-            ln["item"], discord_id, mc_username or "",
-            ln["qty"], ln["line_total"],
-        )
+    for ln, result in zip(lines, results):
+        creator_id = ln["item"].get("creator_discord_id")
+        if ln["item"].get("type") == "raffle" and creator_id:
+            try:
+                from shop.creator import _grant_creator_commission
+                _grant_creator_commission(
+                    creator_id, ln["item_id"], ln["line_total"], result["purchase_id"],
+                )
+            except Exception as exc:
+                print(f"[SHOP] Raffle commission failed: {exc}", file=sys.stderr)
+        elif ln["item"].get("type") != "raffle":
+            _notify_creator_of_sale(
+                ln["item"], discord_id, mc_username or "",
+                ln["qty"], ln["line_total"],
+            )
 
     return results
 
 
 def execute_bin_purchase(
+    discord_id: str,
+    user_roles: list,
+    item_id: str,
+    acknowledged_clean: int | None = None,
+    acknowledged_dirty: int | None = None,
+) -> dict:
+    from shop.admin import _json_write_lock
+    with _json_write_lock:
+        return _execute_bin_purchase(discord_id, user_roles, item_id, acknowledged_clean, acknowledged_dirty)
+
+
+def _execute_bin_purchase(
     discord_id: str,
     user_roles: list,
     item_id: str,
@@ -657,13 +718,22 @@ def execute_bin_purchase(
         raise PurchaseError("Item not found or not visible to your rank", 404)
     if _is_item_creator(item, discord_id):
         raise PurchaseError("You cannot purchase your own item", 403)
-    if item.get("type") != "bin":
-        raise PurchaseError("Item is not a bin item", 400)
+    if item.get("type") not in ("bin", "raffle"):
+        raise PurchaseError("Item is not a purchasable item", 400)
     if not item.get("active", False):
         raise PurchaseError("Item is currently not available", 400)
     variants = item.get("variants") or []
     if len(variants) > 1:
         raise PurchaseError("Items with multiple variants must be purchased through cart checkout", 400)
+    if item.get("type") == "raffle" and not variants:
+        return execute_cart_checkout(discord_id, user_roles, [{
+            "item_id": item_id,
+            "quantity": 1,
+            "acknowledged_spend": (
+                {"clean_ep": acknowledged_clean or 0, "dirty_ep": acknowledged_dirty or 0}
+                if acknowledged_clean is not None or acknowledged_dirty is not None else None
+            ),
+        }])[0]
     if variants:
         return execute_cart_checkout(discord_id, user_roles, [{
             "item_id": item_id,

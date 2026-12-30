@@ -218,6 +218,10 @@ def admin_list_all_items_unfiltered() -> list:
     merged = _merge(items, overrides)
 
     for it in merged:
+        variants = it.get("variants")
+        override = overrides.get(it.get("id")) or {}
+        if isinstance(variants, list) and len(variants) == 1 and "stock" in override:
+            it["variants"] = [{**variants[0], "stock": override["stock"]}]
         c_did = (it.get("creator_discord_id") or "").strip()
         if c_did:
             is_valid = c_did in valid_creator_ids
@@ -354,12 +358,55 @@ def _restore_stock(conn, item_id: str, quantity: int, now_iso: str) -> None:
             (quantity, now_iso, item_id),
         )
 
+
+def _restore_raffle_stock(conn, purchase, quantity: int, now_iso: str) -> None:
+    from shop.items import _load_json
+    from shop.raffle import ensure_raffle_tables
+
+    ensure_raffle_tables(conn)
+    entry = conn.execute(
+        "SELECT variant_label FROM raffle_entries WHERE purchase_id = ?",
+        (purchase["purchase_id"],),
+    ).fetchone()
+    label = entry[0] if entry else ""
+    variants_name = purchase["variant_name"] or ""
+    catalogue = _load_json()
+    item = next((it for it in catalogue if it.get("id") == purchase["item_id"]), None)
+    variants = item.get("variants") if item else None
+    if isinstance(variants, list) and len(variants) > 1:
+        matches = [v for v in variants if label and v.get("label") == label]
+        if len(matches) != 1:
+            matches = [v for v in variants if (v.get("name") or v.get("label") or "") == variants_name]
+        if len(matches) == 1:
+            variant = matches[0]
+            if variant.get("stock") is not None:
+                variant["stock"] += quantity
+                stocks = [v.get("stock") for v in variants]
+                item["stock"] = None if any(stock is None for stock in stocks) else sum(stocks)
+                conn.execute(
+                    "INSERT INTO item_overrides (item_id, stock, updated_by, updated_at) "
+                    "VALUES (?, ?, 'system:refund', ?) ON CONFLICT(item_id) DO UPDATE SET "
+                    "stock = excluded.stock, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+                    (purchase["item_id"], item["stock"], now_iso),
+                )
+                _atomic_write_json(_SHOP_ITEMS_JSON, catalogue)
+            return
+    _restore_stock(conn, purchase["item_id"], quantity, now_iso)
+
+
 def admin_cancel_purchase(purchase_id: str, reason: str, chief_name: str) -> dict:
+    with _json_write_lock:
+        return _admin_cancel_purchase(purchase_id, reason, chief_name)
+
+
+def _admin_cancel_purchase(purchase_id: str, reason: str, chief_name: str) -> dict:
     """Reject a bin purchase. EP refund is automatic (status='rejected' excluded from balance)."""
     now_iso = _now_iso()
     conn = sqlite3.connect(_SHOP_DB, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("BEGIN IMMEDIATE")
+    now_iso = _now_iso()
 
     row = conn.execute(
         "SELECT * FROM bin_purchases WHERE purchase_id = ?", (purchase_id,),
@@ -371,6 +418,15 @@ def admin_cancel_purchase(purchase_id: str, reason: str, chief_name: str) -> dic
         conn.close()
         return {"error": "Purchase already rejected"}
 
+    from shop.raffle import purchase_kind
+    kind, ends_at = purchase_kind(conn, purchase_id)
+    if kind == "entry" and row["status"] != "fulfilled":
+        conn.close()
+        return {"error": "Raffle ticket has already been refunded or rejected"}
+    if kind == "entry" and now_iso >= ends_at:
+        conn.close()
+        return {"error": "Raffle tickets cannot be refunded after the cycle ends"}
+
     conn.execute(
         "UPDATE bin_purchases SET status = 'rejected', chief_note = ?, resolved_at = ? "
         "WHERE purchase_id = ?",
@@ -380,7 +436,10 @@ def admin_cancel_purchase(purchase_id: str, reason: str, chief_name: str) -> dic
         qty = row["quantity"] or 1
     except (IndexError, KeyError):
         qty = 1
-    _restore_stock(conn, row["item_id"], qty, now_iso)
+    if kind == "entry":
+        _restore_raffle_stock(conn, row, qty, now_iso)
+    elif kind != "prize":
+        _restore_stock(conn, row["item_id"], qty, now_iso)
     conn.commit()
     conn.close()
     _reload_items()
@@ -800,6 +859,23 @@ def admin_get_logs(page: int = 1, per_page: int = 50,
             ).fetchall()
             has_more_p = len(raw) > per_page
             purchases  = [dict(r) for r in raw[:per_page]]
+            if purchases and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raffle_entries'"
+            ).fetchone():
+                purchase_ids = [p["purchase_id"] for p in purchases]
+                placeholders = ",".join("?" for _ in purchase_ids)
+                entries = {
+                    row["purchase_id"]: row["ends_at"] for row in conn.execute(
+                        "SELECT e.purchase_id, r.ends_at FROM raffle_entries e "
+                        "JOIN raffle_rounds r ON r.cycle_id = e.cycle_id AND r.item_id = e.item_id "
+                        f"WHERE e.purchase_id IN ({placeholders})",
+                        purchase_ids,
+                    )
+                }
+                for purchase in purchases:
+                    if purchase["purchase_id"] in entries:
+                        purchase["purchase_kind"] = "raffle_entry"
+                        purchase["raffle_ends_at"] = entries[purchase["purchase_id"]]
 
         # bids (skip when type!=bid, status=active applies as filter, skip on non-bid statuses)
         if want_bids and not is_not_bid_status:
@@ -963,6 +1039,14 @@ def admin_get_queue() -> dict:
             "ORDER BY purchased_at ASC"
         ).fetchall()
         pending_purchases = [dict(r) for r in rows]
+
+        if pending_purchases and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raffle_winners'"
+        ).fetchone():
+            prizes = {r[0] for r in conn.execute("SELECT prize_purchase_id FROM raffle_winners")}
+            for purchase in pending_purchases:
+                if purchase["purchase_id"] in prizes:
+                    purchase["purchase_kind"] = "raffle_prize"
 
         # Enrich each pending purchase with the assigned creator's username
         if pending_purchases:
@@ -1159,7 +1243,10 @@ def admin_reject(ticket_type: str, ticket_id: str, reason: str,
             qty = row["quantity"] or 1
         except (IndexError, KeyError):
             qty = 1
-        _restore_stock(conn, row["item_id"], qty, now_iso)
+        from shop.raffle import purchase_kind
+        kind, _ = purchase_kind(conn, ticket_id)
+        if kind != "prize":
+            _restore_stock(conn, row["item_id"], qty, now_iso)
     elif ticket_type == "donation":
         row = conn.execute(
             "SELECT * FROM donation_tickets WHERE ticket_id = ? AND status = 'pending'",
@@ -1217,6 +1304,11 @@ def admin_reject(ticket_type: str, ticket_id: str, reason: str,
     return {"ok": True, "ticket_id": ticket_id, "status": "rejected", "resolved_at": now_iso}
 
 def admin_refund_purchase(purchase_id: str, reason: str, chief_name: str) -> dict:
+    with _json_write_lock:
+        return _admin_refund_purchase(purchase_id, reason, chief_name)
+
+
+def _admin_refund_purchase(purchase_id: str, reason: str, chief_name: str) -> dict:
     """Approve a refund (from refund_pending or fulfilled). Sets status='refunded', restores stock, DMs user."""
     now_iso = _now_iso()
     if not os.path.isfile(_SHOP_DB):
@@ -1224,6 +1316,8 @@ def admin_refund_purchase(purchase_id: str, reason: str, chief_name: str) -> dic
     conn = sqlite3.connect(_SHOP_DB, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("BEGIN IMMEDIATE")
+    now_iso = _now_iso()
 
     row = conn.execute(
         "SELECT * FROM bin_purchases WHERE purchase_id = ?", (purchase_id,),
@@ -1235,6 +1329,15 @@ def admin_refund_purchase(purchase_id: str, reason: str, chief_name: str) -> dic
         conn.close()
         return {"error": "Only fulfilled or refund-pending purchases can be refunded (current: " + row["status"] + ")"}
 
+    from shop.raffle import purchase_kind
+    kind, ends_at = purchase_kind(conn, purchase_id)
+    if kind == "prize":
+        conn.close()
+        return {"error": "Raffle prizes cannot be refunded"}
+    if kind == "entry" and now_iso >= ends_at:
+        conn.close()
+        return {"error": "Raffle tickets cannot be refunded after the cycle ends"}
+
     conn.execute(
         "UPDATE bin_purchases SET status = 'refunded', chief_note = ?, resolved_at = ? "
         "WHERE purchase_id = ?",
@@ -1244,7 +1347,10 @@ def admin_refund_purchase(purchase_id: str, reason: str, chief_name: str) -> dic
         qty = row["quantity"] or 1
     except (IndexError, KeyError):
         qty = 1
-    _restore_stock(conn, row["item_id"], qty, now_iso)
+    if kind == "entry":
+        _restore_raffle_stock(conn, row, qty, now_iso)
+    else:
+        _restore_stock(conn, row["item_id"], qty, now_iso)
     conn.commit()
     conn.close()
     _reload_items()
@@ -1272,7 +1378,7 @@ def admin_refund_purchase(purchase_id: str, reason: str, chief_name: str) -> dic
 
 
 # Item catalogue write operations
-_json_write_lock = threading.Lock()
+_json_write_lock = threading.RLock()
 
 
 def _atomic_write_json(path: str, data) -> None:
@@ -1370,7 +1476,7 @@ def _build_item(fields: dict) -> dict:
     """Build a canonical item dict from raw form fields."""
     import re as _re
     item_type = (fields.get("type") or "bin").strip().lower()
-    if item_type not in ("bin", "auction", "donate"):
+    if item_type not in ("bin", "raffle", "auction", "donate"):
         item_type = "bin"
 
     # visible_to_ranks
@@ -1455,14 +1561,14 @@ def _build_item(fields: dict) -> dict:
         item["winner_count"]       = None
         item["auto_start"]         = None
         _raw_creator = None  # donate items cannot have a creator
-    elif item_type == "bin":
+    elif item_type in ("bin", "raffle"):
         item["price"]         = item["price"] if item["price"] is not None else 0
         item["duration_type"] = None
         item["starting_bid"]     = None
         item["min_increment"]    = None
         item["duration_hours"]   = None
         item["anti_snipe_seconds"] = None
-        item["winner_count"]     = None
+        item["winner_count"]     = (item["winner_count"] or 1) if item_type == "raffle" else None
         item["auto_start"]       = None
     else:
         item["price"]            = None
@@ -1492,7 +1598,7 @@ def _build_item(fields: dict) -> dict:
             if _sv_spend == "clean_only":
                 _sv_accepts = False
             _sv_price = _cap_int(sv.get("price"), 999_999)
-            if item_type == "bin" and _sv_price is None:
+            if item_type in ("bin", "raffle") and _sv_price is None:
                 _sv_price = 0
             sanitized_variants.append({
                 "label":            _sanitize_str(sv.get("label"), 30) or "Variant",
@@ -1511,7 +1617,7 @@ def _build_item(fields: dict) -> dict:
         if sanitized_variants:
             item["variants"] = sanitized_variants
             # Sync top-level stock from variants (bin items only)
-            if item_type == "bin":
+            if item_type in ("bin", "raffle"):
                 if len(sanitized_variants) == 1:
                     item["stock"] = sanitized_variants[0]["stock"]
                 else:
@@ -1569,6 +1675,12 @@ def _items_semantically_equal(old_item: dict | None, new_item: dict | None) -> b
 
 def admin_write_item(item_id: str | None, fields: dict, is_new: bool,
                      actor: str = "unknown") -> dict:
+    with _json_write_lock:
+        return _admin_write_item(item_id, fields, is_new, actor)
+
+
+def _admin_write_item(item_id: str | None, fields: dict, is_new: bool,
+                      actor: str = "unknown") -> dict:
     """Create (is_new=True) or fully update (is_new=False) an item in shop_items.json.
 
     Returns ``{"ok": True, "item": {...}}`` or ``{"error": "..."}"""
@@ -1592,7 +1704,7 @@ def admin_write_item(item_id: str | None, fields: dict, is_new: bool,
             if _multi_variant and not (_vf.get("name") or "").strip():
                 return {"error": f"Variant {_vi + 1}: Display name is required"}
             # Price: whole number check for bin variants
-            if _item_type_for_check == "bin":
+            if _item_type_for_check in ("bin", "raffle"):
                 _vp_raw = _vf.get("price")
                 if _vp_raw not in (None, "", "null"):
                     try:
@@ -1613,7 +1725,7 @@ def admin_write_item(item_id: str | None, fields: dict, is_new: bool,
                 return {"error": f"{_vlabel}: Spend order 'clean_only' requires Accepts Dirty EP to be No"}
     else:
         # Top-level validation (no variants)
-        if _item_type_for_check == "bin":
+        if _item_type_for_check in ("bin", "raffle"):
             _price_raw = fields.get("price")
             if _price_raw not in (None, "", "null"):
                 try:
@@ -1672,12 +1784,39 @@ def admin_write_item(item_id: str | None, fields: dict, is_new: bool,
                     )
                 }
             _override = _load_overrides().get(item_id) or {}
+            if "_conversion_stocks" in fields and item.get("type") == "raffle":
+                old_variants = old_item.get("variants") or []
+                if len(old_variants) > 1:
+                    current_stocks = [v.get("stock") for v in old_variants]
+                else:
+                    stock = _override.get("stock", old_item.get("stock"))
+                    if stock is None and old_variants:
+                        stock = old_variants[0].get("stock")
+                    current_stocks = [stock]
+                expected = fields["_conversion_stocks"]
+                if (old_type != fields.get("_conversion_type") or not isinstance(expected, list)
+                        or [_coerce_int(stock) for stock in expected] != current_stocks):
+                    return {"error": "Item stock or type changed while editing. Refresh Manage Shop and try again."}
             _old_for_compare = dict(old_item)
             if "active" in _override:
                 _old_for_compare["active"] = _override["active"]
             if _items_semantically_equal(_old_for_compare, item):
                 return {"error": "No changes to save"}
             items[idx] = item
+
+        if item.get("type") == "raffle" and os.path.isfile(_SHOP_DB):
+            from contextlib import closing
+            from shop.bin import _get_cycle_id
+            with closing(sqlite3.connect(_SHOP_DB, timeout=5)) as raffle_conn:
+                if raffle_conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raffle_rounds'"
+                ).fetchone():
+                    raffle_round = raffle_conn.execute(
+                        "SELECT winner_count FROM raffle_rounds WHERE cycle_id = ? AND item_id = ?",
+                        (_get_cycle_id(_now()), item["id"]),
+                    ).fetchone()
+                    if raffle_round and raffle_round[0] != item["winner_count"]:
+                        return {"error": "The number of raffle winners cannot be changed after tickets are sold this cycle"}
 
         try:
             _atomic_write_json(_SHOP_ITEMS_JSON, items)
@@ -1796,6 +1935,11 @@ def admin_write_item(item_id: str | None, fields: dict, is_new: bool,
     return {"ok": True, "item": item}
 
 def admin_delete_item(item_id: str, actor: str = "unknown") -> dict:
+    with _json_write_lock:
+        return _admin_delete_item(item_id, actor)
+
+
+def _admin_delete_item(item_id: str, actor: str = "unknown") -> dict:
     """Remove an item from shop_items.json. Returns ``{"ok": True}`` or ``{"error": "..."}``"""
     _deleted_item = None
     with _json_write_lock:

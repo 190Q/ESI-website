@@ -1200,6 +1200,8 @@
       html += '<span class="sa-item-id" data-label="ID">' + esc(item.id) + '</span>';
       var _typePill = item.type === 'auction'
         ? '<span class="sa-pill sa-pill--auction">Auction</span>'
+        : item.type === 'raffle'
+        ? '<span>Raffle</span>'
         : item.type === 'donate'
         ? '<span class="sa-pill sa-pill--donate">Donation</span>'
         : '<span class="sa-pill sa-pill--bin">Bin</span>';
@@ -2433,6 +2435,7 @@
     h += '</div>';
     h += '<div class="ie-field" id="ieTypeField"' + (_ieActiveVariant >= 0 ? ' style="display:none"' : '') + '><label class="ie-label">Type</label>' +
          '<select id="ieType" class="ie-input"><option value="bin"' + _sel(itType === 'bin') + '>Bin</option>' +
+         '<option value="raffle"' + _sel(itType === 'raffle') + '>Raffle</option>' +
          '<option value="auction"' + _sel(itType === 'auction') + '>Auction</option>' +
          '<option value="donate"' + _sel(itType === 'donate') + '>Donate</option></select></div>';
     h += '<div class="ie-field"><label class="ie-label">Active</label>' +
@@ -2522,6 +2525,11 @@
          }).join('') + '</select></div>';
     h += '</div></div>'; // EP section
     } // end if (!_ieVariants.length)
+
+    h += '<div class="ie-section" data-ie-raffle><div class="ie-section-title">Raffle</div>';
+    h += '<div class="ie-field"><label class="ie-label" for="ieRaffleWinners">Winners per cycle</label>' +
+         '<input id="ieRaffleWinners" type="text" inputmode="numeric" class="ie-input ie-num" value="' + _v(it.winner_count, 1) + '" maxlength="2" />' +
+         '<div class="ie-hint">Each item purchased is one ticket. The winner count is fixed once tickets are sold for the cycle.</div></div></div>';
 
     function _utcToLocal(iso) {
       if (!iso) return '';
@@ -2682,8 +2690,9 @@
     if (!typeEl) return;
     var t = typeEl.value;
     var isDonate = t === 'donate';
-    modal.querySelectorAll('[data-ie-bin]').forEach(function (el) { el.style.display = t === 'bin' ? '' : 'none'; });
+    modal.querySelectorAll('[data-ie-bin]').forEach(function (el) { el.style.display = (t === 'bin' || t === 'raffle') ? '' : 'none'; });
     modal.querySelectorAll('[data-ie-auction]').forEach(function (el) { el.style.display = t === 'auction' ? '' : 'none'; });
+    modal.querySelectorAll('[data-ie-raffle]').forEach(function (el) { el.style.display = t === 'raffle' ? '' : 'none'; });
     modal.querySelectorAll('[data-ie-pricing]').forEach(function (el) { el.style.display = isDonate ? 'none' : ''; });
     modal.querySelectorAll('[data-ie-ep]').forEach(function (el) { el.style.display = isDonate ? 'none' : ''; });
     modal.querySelectorAll('[data-ie-creator]').forEach(function (el) { el.style.display = isDonate ? 'none' : ''; });
@@ -2758,7 +2767,7 @@
       duration_type:         durType,
       duration_hours:        durHrsVal,
       anti_snipe_seconds:    gv('ieAntiSnipe'),
-      winner_count:          gv('ieWinners'),
+      winner_count:          gv('ieType') === 'raffle' ? gv('ieRaffleWinners') : gv('ieWinners'),
       auto_start:            gv('ieAutoStart'),
       accepts_dirty_ep:      _hasVariants ? (_firstV.accepts_dirty_ep || 'true') : gv('ieDirtyEP'),
       spend_order:           _hasVariants ? (_firstV.spend_order || 'clean_first') : gv('ieSpendOrder'),
@@ -2808,7 +2817,7 @@
         price: _gv('iePrice'), stock: _gv('ieStock'), maxQty: _gv('ieMaxQty'),
         startBid: _gv('ieStartBid'), minInc: _gv('ieMinInc'),
         durType: _gv('ieDurType'), durHrs: _gv('ieDurHrs'),
-        antiSnipe: _gv('ieAntiSnipe'), winners: _gv('ieWinners'), autoStart: _gv('ieAutoStart'),
+        antiSnipe: _gv('ieAntiSnipe'), winners: _gv('ieWinners'), raffleWinners: _gv('ieRaffleWinners'), autoStart: _gv('ieAutoStart'),
         dirtyEP: _gv('ieDirtyEP'), spendOrder: _gv('ieSpendOrder'),
         cdType: _gv('ieCooldownType'), cdNum: _gv('ieCooldownNum'),
         actAt: _gv('ieActivateAt'), deactAt: _gv('ieDeactivateAt'),
@@ -2826,6 +2835,7 @@
       _sv('ieStartBid', s.startBid); _sv('ieMinInc', s.minInc);
       _sv('ieDurType', s.durType); _sv('ieDurHrs', s.durHrs);
       _sv('ieAntiSnipe', s.antiSnipe); _sv('ieWinners', s.winners); _sv('ieAutoStart', s.autoStart);
+      _sv('ieRaffleWinners', s.raffleWinners);
       _sv('ieDirtyEP', s.dirtyEP); _sv('ieSpendOrder', s.spendOrder);
       _sv('ieCooldownType', s.cdType); _sv('ieCooldownNum', s.cdNum);
       _sv('ieActivateAt', s.actAt); _sv('ieDeactivateAt', s.deactAt);
@@ -3413,6 +3423,13 @@
         }
       }
 
+      if (!isNew && origItem && origItem.type === 'bin' && fields.type === 'raffle' && _ieEditBaselineSnapshot) {
+        var conversionBaseline = JSON.parse(_ieEditBaselineSnapshot);
+        fields._conversion_type = conversionBaseline.type;
+        fields._conversion_stocks = (conversionBaseline.variants || []).map(function (variant) {
+          return variant.stock === '' ? null : Number(variant.stock);
+        });
+      }
       btn.disabled = true; btn.textContent = isNew ? 'Creating\u2026' : 'Saving\u2026';
       var req = isNew
         ? apiPost('/api/admin/shop/items', fields)
@@ -3653,7 +3670,7 @@
     } else if (isPurchase || isRefund) {
       html += isRefund
         ? '<span class="sa-q-type sa-q-type--refund">Refund Request</span>'
-        : '<span class="sa-q-type sa-q-type--purchase">Shop item</span>';
+        : '<span class="sa-q-type sa-q-type--purchase">' + (d.purchase_kind === 'raffle_prize' ? 'Raffle prize' : 'Shop item') + '</span>';
       var slugText = esc(d.item_id);
       if (d.variant_name) slugText += ' \u00b7 ' + esc(d.variant_name);
       try { if (d.quantity && d.quantity > 1) slugText += ' \u00d7' + d.quantity; } catch (ignore) {}
@@ -3900,17 +3917,19 @@
       .catch(function () { showToast('\u26a0 Network error', 'warn'); triggerBtn.disabled = false; triggerBtn.textContent = 'Approve'; });
   }
 
-  function openRefundModal(purchaseId, triggerBtn) {
+  function openRefundModal(purchaseId, triggerBtn, isRaffle) {
     var modal = document.getElementById('saModal');
     modal.innerHTML =
       '<button class="modal-close" aria-label="Close">' + _svg.close + '</button>' +
-      '<div class="shop-modal-title">Approve Refund</div>' +
+      '<div class="shop-modal-title">' + (isRaffle ? 'Refund Raffle Tickets' : 'Approve Refund') + '</div>' +
       '<div class="shop-modal-body">' +
-        '<p>Approve this refund request? The user\u2019s EP will be restored and stock will be incremented.</p>' +
+        (isRaffle
+          ? '<p>Refund these tickets and remove them from the draw? The user\u2019s EP will be restored.</p>'
+          : '<p>Approve this refund request? The user\u2019s EP will be restored and stock will be incremented.</p>') +
         '<p style="color:var(--text-faint);font-size:0.75rem;margin:6px 0 0">The user will be notified via DM.</p>' +
       '</div>' +
       '<div class="shop-modal-actions">' +
-        '<button class="shop-modal-btn shop-modal-btn--confirm" id="saRefundConfirm">Approve Refund</button>' +
+        '<button class="shop-modal-btn shop-modal-btn--confirm" id="saRefundConfirm">' + (isRaffle ? 'Refund Tickets' : 'Approve Refund') + '</button>' +
       '</div>';
     document.getElementById('saModalBackdrop').classList.add('open');
     document.getElementById('saRefundConfirm').addEventListener('click', function () {
@@ -3926,14 +3945,19 @@
             if (_queueData && _queueData.refund_requests) {
               _queueData.refund_requests = _queueData.refund_requests.filter(function (p) { return p.purchase_id !== purchaseId; });
             }
+            if (isRaffle) {
+              _logsData = null;
+              _logsFeed = null;
+              _renderLogsBody();
+            }
             _updateQueuePillCounts();
             _checkQueueEmpty();
           } else {
             showToast('\u26a0 ' + (res.data.error || 'Failed'), 'warn');
-            confirmBtn.disabled = false; confirmBtn.textContent = 'Approve Refund';
+            confirmBtn.disabled = false; confirmBtn.textContent = isRaffle ? 'Refund Tickets' : 'Approve Refund';
           }
         })
-        .catch(function () { showToast('\u26a0 Network error', 'warn'); confirmBtn.disabled = false; confirmBtn.textContent = 'Approve Refund'; });
+        .catch(function () { showToast('\u26a0 Network error', 'warn'); confirmBtn.disabled = false; confirmBtn.textContent = isRaffle ? 'Refund Tickets' : 'Approve Refund'; });
     });
   }
 
@@ -4602,7 +4626,7 @@
     (data.purchases || []).forEach(function (p) {
       feed.push({ type: 'purchase', date: p.purchased_at, user: p.username, item: p.item_id,
         ep: p.ep_spent, clean: p.clean_ep_spent, dirty: p.dirty_ep_spent, status: p.status,
-        id: p.purchase_id, chief_note: p.chief_note });
+        id: p.purchase_id, chief_note: p.chief_note, purchaseKind: p.purchase_kind, raffleEndsAt: p.raffle_ends_at });
     });
     (data.bids || []).forEach(function (b) {
       feed.push({ type: 'bid', date: b.placed_at, user: b.username, item: b.item_id,
@@ -4750,13 +4774,20 @@
       html += '<span data-label="Time">' + fmtDate(f.date) + '</span>';
       html += '<span data-label="User">' + esc(f.user) + '</span>';
       html += '<span data-label="Item">' + esc(f.item) + '</span>';
+      var typeLabel = f.purchaseKind === 'raffle_entry' ? 'Raffle tickets' : _fType;
       html += '<span data-label="Type"><span class="sa-log-type sa-log-type--' + _fType + '">' +
-        (_typeIcons[_fType] || '') + '<span class="sa-log-type__label" title="' + esc(_fType) + '">' + esc(_fType) + '</span></span></span>';
+        (_typeIcons[_fType] || '') + '<span class="sa-log-type__label" title="' + esc(typeLabel) + '">' + esc(typeLabel) + '</span></span></span>';
       html += '<span class="sa-log-ep" data-label="EP"><span class="sa-log-ep-total">' + num(f.ep) + ' EP</span>' +
         '<span class="sa-log-ep-split">' + num(f.clean) + 'c + ' + num(f.dirty) + 'd</span></span>';
       var sc = _statusCfg[f.status] || { icon: '', cls: 'active' };
       html += '<span data-label="Status"><span class="sa-log-status sa-log-status--' + sc.cls + '">' +
-        sc.icon + ' ' + esc(f.status) + '</span></span>';
+        sc.icon + ' ' + esc(f.status) + '</span>';
+      if (f.purchaseKind === 'raffle_entry' && f.status === 'fulfilled' &&
+          f.raffleEndsAt && new Date(f.raffleEndsAt).getTime() > Date.now() &&
+          _canParliamentEditShopAdmin('queue', 'queue_actions')) {
+        html += ' <button type="button" class="sa-action-btn" data-raffle-refund="' + esc(f.id) + '">Refund</button>';
+      }
+      html += '</span>';
       html += '</div>';
     });
     html += '</div>';
@@ -4771,6 +4802,9 @@
 
     c.innerHTML = html;
     if (isMobileFilterLayout) _bindLogsFilterDropdown('saLogFilterBar', 'saLogFilterBtn');
+    c.querySelectorAll('[data-raffle-refund]').forEach(function (btn) {
+      btn.addEventListener('click', function () { openRefundModal(btn.dataset.raffleRefund, btn, true); });
+    });
 
     // log type switcher
     document.getElementById('saLogTypeView').addEventListener('change', function () {

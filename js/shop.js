@@ -891,6 +891,7 @@
           '<div class="sf-chips">' +
             '<button class="shop-chip' + (_filterType === 'all' ? ' active' : '') + '" data-sftype="all">All</button>' +
             '<button class="shop-chip' + (_filterType === 'bin' ? ' active' : '') + '" data-sftype="bin">Bin</button>' +
+            '<button class="shop-chip' + (_filterType === 'raffle' ? ' active' : '') + '" data-sftype="raffle">Raffle</button>' +
             '<button class="shop-chip' + (_filterType === 'donate' ? ' active' : '') + '" data-sftype="donate">Donation</button>' +
             '<button class="shop-chip' + (_filterType === 'auction' ? ' active' : '') + '" data-sftype="auction">Auction</button>' +
           '</div>' +
@@ -1161,7 +1162,7 @@
     var auctionItems = (_auctionData && _auctionData.auctions) ? _auctionData.auctions : [];
     var myUuid       = (_auctionData && _auctionData.uuid) ? _auctionData.uuid : '';
 
-    var showBin     = (_filterType === 'all' || _filterType === 'bin' || _filterType === 'donate');
+    var showBin     = (_filterType === 'all' || _filterType === 'bin' || _filterType === 'raffle' || _filterType === 'donate');
     var showAuction = (_filterType === 'all' || _filterType === 'auction');
     var filtered    = [];
     var searchLow   = _filterSearch.trim().toLowerCase();
@@ -1170,7 +1171,8 @@
     var fBin = [];
     if (showBin) {
       fBin = binItems.slice();
-      if (_filterType === 'bin') fBin = fBin.filter(function (it) { return it.type !== 'donate'; });
+      if (_filterType === 'bin') fBin = fBin.filter(function (it) { return it.type === 'bin'; });
+      else if (_filterType === 'raffle') fBin = fBin.filter(function (it) { return it.type === 'raffle'; });
       else if (_filterType === 'donate') fBin = fBin.filter(function (it) { return it.type === 'donate'; });
       if (searchLow) fBin = fBin.filter(function (it) {
         return (it.name || '').toLowerCase().indexOf(searchLow) !== -1 ||
@@ -1447,7 +1449,7 @@
     else html += '<div class="shop-card-img shop-card-img--empty' + (isDonate ? ' donate-card-icon' : '') + '">' + (isDonate ? _svg.gem : 'No Image') + '</div>';
     html += isDonate
       ? '<span class="shop-item-type-badge shop-item-type-badge--donate">Donate</span>'
-      : '<span class="shop-item-type-badge shop-item-type-badge--bin">Bin</span>';
+      : '<span class="shop-item-type-badge shop-item-type-badge--bin">' + (item.type === 'raffle' ? 'Raffle' : 'Bin') + '</span>';
     var _schedR = (!shopDisabled && !isDonate) ? _scheduleRibbon(item) : null;
     if (_schedR) {
       html += _schedR;
@@ -1458,6 +1460,9 @@
     html += '<div class="shop-card-name">' + esc(item.name) + '</div>';
     html += '<div class="shop-card-divider"><span class="shop-card-divider-icon">' + _svg.diamond + '</span></div>';
     html += '<div class="shop-card-desc">' + renderShopDescription(itemDescription(item), true) + '</div>';
+    if (item.type === 'raffle') {
+      html += '<div class="shop-raffle-info">' + num(item.winner_count || 1) + ' winner' + ((item.winner_count || 1) === 1 ? '' : 's') + ' per cycle</div>';
+    }
     if (!isDonate) html += sellerLine(item);
     if (isDonate) {
       html += '<div class="shop-card-meta"><span class="shop-card-price">1 LE = ' + _DONATE_LE_TO_EP + ' EP</span>';
@@ -1469,14 +1474,14 @@
       var _vPrices = _variants.map(function (v) { return v.price || 0; });
       var _lowestP = Math.min.apply(null, _vPrices);
       var _allSameEp = _variants.every(function (v) { return !!v.accepts_dirty_ep === !!_variants[0].accepts_dirty_ep; });
-      html += '<div class="shop-card-meta"><span class="shop-card-price">from ' + num(_lowestP) + ' EP</span>';
+      html += '<div class="shop-card-meta"><span class="shop-card-price">from ' + num(_lowestP) + ' EP' + (item.type === 'raffle' ? ' / ticket' : '') + '</span>';
       html += _allSameEp
         ? ((!_variants[0].accepts_dirty_ep || _variants[0].spend_order === 'clean_only')
           ? '<span class="shop-card-badge shop-card-badge--clean">Clean EP Only</span>'
           : '<span class="shop-card-badge shop-card-badge--any">Any EP</span>')
         : '<span class="shop-card-badge shop-card-badge--any">Any EP</span>';
       } else {
-        html += '<div class="shop-card-meta"><span class="shop-card-price">' + num(item.price) + ' EP</span>';
+        html += '<div class="shop-card-meta"><span class="shop-card-price">' + num(item.price) + ' EP' + (item.type === 'raffle' ? ' / ticket' : '') + '</span>';
         html += (!item.accepts_dirty_ep || item.spend_order === 'clean_only')
           ? '<span class="shop-card-badge shop-card-badge--clean">Clean EP Only</span>'
           : '<span class="shop-card-badge shop-card-badge--any">Any EP</span>';
@@ -1775,6 +1780,12 @@
 
     if (_mIsMultiV) html += '<div class="detail-selected-variant">Selected variant: ' + esc(_mEff.name || _mEff.label) + '</div>';
     html += detailDescription(itemDescription(item, _mVariants[_mSelIdx]));
+    if (item.type === 'raffle') {
+      var winnerCount = item.winner_count || 1;
+      html += '<p class="shop-raffle-info">Each item is one raffle ticket. More tickets increase your chance of winning. ' +
+        num(winnerCount) + ' distinct winner' + (winnerCount === 1 ? '' : 's') + ' will be drawn at the end of the cycle. ' +
+        'Contact an admin before the draw to request a ticket refund.</p>';
+    }
     html += sellerLine(item);
     html += '<div class="detail-meta-row">';
     if (_mIsMultiV) {
@@ -2318,7 +2329,10 @@
       if (res.ok && res.data.ok) {
         cartClear();
         closeModal();
-        showToast(_svg.check + ' Order submitted! A Chief will fulfil your items.', 'success');
+        var hasRaffle = items.some(function (line) {
+          return (_binData.items || []).some(function (item) { return item.id === line.item_id && item.type === 'raffle'; });
+        });
+        showToast(_svg.check + (hasRaffle ? ' Order submitted! Raffle tickets are entered for this cycle.' : ' Order submitted! A Chief will fulfil your items.'), 'success');
         fetchBinData(function () { renderBalanceBar(); renderContent(); });
       } else {
         showToast(_svg.warn + (res.data.error || 'Checkout failed.'), 'warn');
@@ -2384,7 +2398,7 @@
         modal.innerHTML =
           '<button class="modal-close">\u2715</button>' +
           '<div class="result-icon">' + _svg.hourglass + '</div>' +
-          '<div class="result-msg">Purchase submitted! A Chief will fulfill your order.</div></div>';
+          '<div class="result-msg">' + (item.type === 'raffle' ? 'Your raffle ticket is entered for this cycle.' : 'Purchase submitted! A Chief will fulfil your order.') + '</div></div>';
         showToast('\u2713 ' + (item.name || 'Item') + ' purchased!', 'success');
         fetchBinData(function () { renderBalanceBar(); renderContent(); });
       } else {
@@ -2631,9 +2645,13 @@
     var feed = [];
 
     purchases.forEach(function (p) {
+      var outcome = p.status;
+      if (p.purchase_kind === 'raffle_entry' && p.status === 'fulfilled') {
+        outcome = p.raffle_drawn ? (p.raffle_won ? 'Won' : 'Not selected') : 'Entered';
+      }
       feed.push({
         kind: 'purchase', name: p.item_id, date: p.purchased_at,
-        amount: p.ep_spent, outcome: p.status,
+        amount: p.ep_spent, outcome: outcome, purchaseKind: p.purchase_kind,
         qty: p.quantity || 1,
         cleanEp: p.clean_ep_spent || 0,
         dirtyEp: p.dirty_ep_spent || 0,
@@ -2693,7 +2711,7 @@
     // Filter tabs
     html += '<div class="orders-filters">';
     ['all', 'purchase', 'bid', 'donation'].forEach(function (f) {
-      var labels = { all: 'All', purchase: 'Bin purchase', bid: 'Auction bid', donation: 'Donation' };
+      var labels = { all: 'All', purchase: 'Purchases', bid: 'Auction bid', donation: 'Donation' };
       html += '<button class="orders-filter-btn' + (_ordersFilter === f ? ' active' : '') + '" data-ofilter="' + f + '">' + labels[f] + '</button>';
     });
     html += '</div>';
@@ -2710,7 +2728,7 @@
         if (e.kind === 'purchase' && e.qty > 1) html += ' <span class="order-qty">&times;' + e.qty + '</span>';
         html += '</span>';
         html += '<span class="order-item-date">' + fmtDate(e.date) + '</span></span>';
-        html += '<span>' + _typePillHtml(e.kind) + '</span>';
+        html += '<span>' + (e.purchaseKind === 'raffle_entry' ? 'Raffle tickets' : e.purchaseKind === 'raffle_prize' ? 'Raffle prize' : _typePillHtml(e.kind)) + '</span>';
         html += '<span class="order-amount-cell">';
         html += '<span>' + num(e.amount) + ' EP</span>';
         if (e.kind === 'purchase' && (e.cleanEp || e.dirtyEp)) {
@@ -2718,7 +2736,7 @@
         }
         html += '</span>';
         html += '<span class="order-outcome-cell">' + _outcomeHtml(e);
-        if (!_shopMaintenanceViewOnly && e.kind === 'purchase' && e.outcome === 'fulfilled' && e.purchaseId) {
+        if (!_shopMaintenanceViewOnly && e.kind === 'purchase' && !e.purchaseKind && e.outcome === 'fulfilled' && e.purchaseId) {
           var hasPendingRefund = feed.some(function (f) { return f.kind === 'purchase' && f.outcome === 'refund_pending'; });
           if (!hasPendingRefund) {
             html += '<button class="order-refund-btn" data-refund-id="' + esc(e.purchaseId) + '">Request Refund</button>';

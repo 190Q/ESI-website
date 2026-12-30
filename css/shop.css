@@ -120,6 +120,11 @@
 .shop-top-actions--empty {
   display: none !important;
 }
+.shop-raffle-info {
+  color: var(--gold-light);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
 .shop-maintenance-hero {
   max-width: 60ch;
   margin: 0 auto;

@@ -1367,6 +1367,11 @@ def auction_close_loop():
         except Exception as exc:
             print(f"[AUCTION] Auto-start worker error: {exc}", file=sys.stderr)
         try:
+            from shop.raffle import draw_due_raffles
+            draw_due_raffles()
+        except Exception as exc:
+            print(f"[RAFFLE] Draw worker error: {exc}", file=sys.stderr)
+        try:
             _cycle_result = announce_previous_cycle_if_due()
             if not _cycle_result.get("ok"):
                 print(

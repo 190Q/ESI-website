@@ -824,7 +824,7 @@ def _coerce_item_types(item: dict) -> None:
                     elif not isinstance(val, bool):
                         v[vf] = bool(val)
         # Sync top-level stock from variants (same logic as admin._build_item)
-        if item.get("type", "bin") == "bin":
+        if item.get("type", "bin") in ("bin", "raffle"):
             if len(variants) == 1:
                 item["stock"] = variants[0].get("stock")
             else:
@@ -841,6 +841,20 @@ _BLOCKED_REQUEST_FIELDS = frozenset({
 })
 # Fields blocked during approval
 _BLOCKED_APPLY_FIELDS = frozenset({"id", "creator_discord_id"})
+
+
+def _raffle_request_error(existing: dict | None, changes: dict) -> str | None:
+    current_type = (existing or {}).get("type")
+    requested_type = changes.get("type", current_type)
+    if current_type != "raffle" and requested_type == "raffle":
+        return "Raffle items must be configured in Manage Shop"
+    if current_type == "raffle" and (
+        requested_type != "raffle"
+        or ("winner_count" in changes and _safe_int(changes["winner_count"]) != existing.get("winner_count"))
+    ):
+        return "Raffle type and winner count must be changed in Manage Shop"
+    return None
+
 
 # Creator Item Requests
 def submit_item_request(
@@ -888,12 +902,16 @@ def submit_item_request(
         return {"error": "You are banned from the shop"}
 
     # If editing, verify ownership
+    existing = None
     if item_id:
         existing = get_item_unfiltered(item_id)
         if existing is None:
             return {"error": f"Item {item_id!r} not found"}
         if existing.get("creator_discord_id") != discord_id:
             return {"error": "You can only edit your own items"}
+    raffle_error = _raffle_request_error(existing, changes)
+    if raffle_error:
+        return {"error": raffle_error}
 
     try:
         conn = _get_conn(timeout=10)
@@ -1007,6 +1025,11 @@ def list_item_requests(status_filter: str | None = None) -> list:
     return result
 
 def approve_item_request(req_id: str, reviewer: str) -> dict:
+    with _json_write_lock:
+        return _approve_item_request(req_id, reviewer)
+
+
+def _approve_item_request(req_id: str, reviewer: str) -> dict:
     """Approve an item request: applies changes to the JSON catalogue.
 
     For new items: generates a UUID-based item ID, stamps creator_discord_id,
@@ -1042,6 +1065,13 @@ def approve_item_request(req_id: str, reviewer: str) -> dict:
             conn.close()
             return {"error": "Malformed changes data"}
 
+        from shop.items import _load_json
+        existing = next((it for it in _load_json() if it.get("id") == item_id), None) if item_id else None
+        raffle_error = _raffle_request_error(existing, changes)
+        if raffle_error:
+            conn.close()
+            return {"error": raffle_error}
+
         conn.execute(
             "UPDATE creator_item_requests SET status = 'approved', "
             "reviewed_at = ?, reviewer = ? WHERE id = ?",
@@ -1067,6 +1097,22 @@ def approve_item_request(req_id: str, reviewer: str) -> dict:
                         for k, v in changes.items():
                             if k not in _BLOCKED_APPLY_FIELDS:
                                 items[i][k] = v
+                        if it.get("type") == "raffle" and isinstance(changes.get("variants"), list):
+                            from shop.items import _load_overrides
+                            old_variants = it.get("variants") or []
+                            live_stock = (_load_overrides().get(item_id) or {}).get("stock", it.get("stock"))
+                            variants = [dict(v) for v in changes["variants"]]
+                            for variant in variants:
+                                old_variant = next(
+                                    (v for v in old_variants if v.get("label") == variant.get("label")), None,
+                                )
+                                if len(old_variants) <= 1 and (
+                                    old_variant is not None or (not old_variants and variant is variants[0])
+                                ):
+                                    variant["stock"] = live_stock
+                                elif old_variant is not None:
+                                    variant["stock"] = old_variant.get("stock")
+                            items[i]["variants"] = variants
                         _coerce_item_types(items[i])
                         found = True
                         break
@@ -1121,7 +1167,8 @@ def approve_item_request(req_id: str, reviewer: str) -> dict:
                 ov_active = ov_row["active"]
                 updates = []
                 params = []
-                if ov_stock is not None and ov_stock != new_stock:
+                sync_stock = written_item.get("type") != "raffle" or "variants" in changes
+                if sync_stock and ov_stock is not None and ov_stock != new_stock:
                     updates.append("stock = ?")
                     params.append(new_stock)
                 if ov_active is not None and (bool(ov_active) if ov_active is not None else None) != new_active:
@@ -1457,8 +1504,16 @@ def get_creator_orders(discord_id: str) -> dict:
             f"ORDER BY purchased_at DESC",
             own_ids,
         ).fetchall()
+        prizes = set()
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raffle_winners'"
+        ).fetchone():
+            prizes = {row[0] for row in conn.execute("SELECT prize_purchase_id FROM raffle_winners")}
         conn.close()
         orders = [dict(r) for r in rows]
+        for order in orders:
+            if order["purchase_id"] in prizes:
+                order["purchase_kind"] = "raffle_prize"
     except sqlite3.Error:
         orders = []
 
@@ -1565,7 +1620,10 @@ def reject_own_order(discord_id: str, purchase_id: str, reason: str, actor: str 
             qty = row["quantity"] or 1
         except (IndexError, KeyError):
             qty = 1
-        _restore_stock(conn, item_id, qty, now_iso)
+        from shop.raffle import purchase_kind
+        kind, _ = purchase_kind(conn, purchase_id)
+        if kind != "prize":
+            _restore_stock(conn, item_id, qty, now_iso)
         conn.commit()
         conn.close()
     except sqlite3.Error as exc:

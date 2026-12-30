@@ -358,6 +358,8 @@ def _build_cycle_message(ended_cycle_id: int, target: dict) -> tuple[str, dict]:
     winners = _fetch_cycle_auction_winners(ended_start_iso, ended_end_iso)
     winning_auctions = _fetch_cycle_winning_auctions(ended_start_iso, ended_end_iso)
     created_items = _fetch_cycle_created_items(ended_start_iso, ended_end_iso)
+    from shop.raffle import get_cycle_winners
+    raffle_winners = get_cycle_winners(ended_cycle_id, _SHOP_DB)
 
     top_user_ref = None
     if leaderboard_rows:
@@ -423,6 +425,12 @@ def _build_cycle_message(ended_cycle_id: int, target: dict) -> tuple[str, dict]:
     if flavor_lines:
         lines.extend(flavor_lines)
         lines.append("")
+    if raffle_winners:
+        lines.append("# 🎉 Raffle Winners 🎉")
+        for win in raffle_winners:
+            winner_ref = _format_user_ref(win.get("uuid"), win.get("username"), uuid_map)
+            lines.append(f"> **{win['item_name']}** — {winner_ref}")
+        lines.append("")
     lines.extend(
         [
             "__**EP Leaderboard**__",
@@ -453,6 +461,7 @@ def _build_cycle_message(ended_cycle_id: int, target: dict) -> tuple[str, dict]:
         "total_ep": total_ep,
         "leaderboard_group_count": min(len(leaderboard_rows), 15),
         "winner_count": len(winners),
+        "raffle_winner_count": len(raffle_winners),
         "created_item_count": len(created_items),
     }
 
@@ -529,9 +538,11 @@ def send_cycle_end_announcement(
             "cycle_id": ended_cycle_id,
             "target_environment": announcement_env,
         }
+    if not dry_run and not os.path.isfile(_SHOP_DB):
+        return {"ok": False, "error": "Shop database is unavailable"}
     try:
         message, stats = _build_cycle_message(ended_cycle_id, target)
-    except RuntimeError as exc:
+    except (RuntimeError, sqlite3.Error) as exc:
         return {
             "ok": False,
             "cycle_id": ended_cycle_id,

@@ -224,7 +224,7 @@ def _resolve_multi_quantity(item: dict) -> dict:
     """
     item = dict(item)
     variants = item.get("variants")
-    if item.get("type") == "bin" and isinstance(variants, list) and len(variants) == 1:
+    if item.get("type") in ("bin", "raffle") and isinstance(variants, list) and len(variants) == 1:
         variant = variants[0]
         if isinstance(variant, dict):
             if item.get("stock") is None and variant.get("stock") is not None:

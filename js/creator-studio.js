@@ -364,6 +364,8 @@
         // Type pill
         var typePill = item.type === 'auction'
           ? '<span class="sa-pill sa-pill--auction">Auction</span>'
+          : item.type === 'raffle'
+          ? '<span class="sa-pill sa-pill--bin">Raffle</span>'
           : item.type === 'donate'
           ? '<span class="sa-pill sa-pill--donate">Donation</span>'
           : '<span class="sa-pill sa-pill--bin">Bin</span>';
@@ -686,7 +688,7 @@
     /* Basic Info (hidden when variant tab active) */
     h += '<div class="ie-section" id="csBasicInfo"'+(_csActiveVar>=0?' style="display:none"':'')+'><div class="ie-section-title">Basic Info</div><div class="ie-row">';
     h += '<div class="ie-field ie-field--wide"><label class="ie-label">Name</label><input id="csF_name" class="ie-input" value="'+esc(it.name||'')+'" placeholder="Display name" maxlength="80" /></div>';
-    h += '<div class="ie-field" id="csTypeField"'+(_csActiveVar>=0?' style="display:none"':'')+'><label class="ie-label">Type</label><select id="csF_type" class="ie-input"><option value="bin"'+_sel(itType==='bin')+'>Bin</option><option value="auction"'+_sel(itType==='auction')+'>Auction</option></select></div>';
+    h += '<div class="ie-field" id="csTypeField"'+(_csActiveVar>=0?' style="display:none"':'')+'><label class="ie-label">Type</label><select id="csF_type" class="ie-input"'+(itType==='raffle'?' disabled':'')+'><option value="bin"'+_sel(itType==='bin')+'>Bin</option><option value="auction"'+_sel(itType==='auction')+'>Auction</option>'+(itType==='raffle'?'<option value="raffle" selected>Raffle</option>':'')+'</select></div>';
     h += '<div class="ie-field"><label class="ie-label">Active</label><select id="csF_active" class="ie-input"><option value="true"'+_sel(it.active!==false)+'>Yes</option><option value="false"'+_sel(it.active===false)+'>No</option></select></div>';
     h += '</div></div>';
 
@@ -1605,7 +1607,7 @@
     if (isOrder) {
       html += '<span class="sa-q-user">' + esc(d.username || 'Unknown buyer') + '</span>';
       html += '<div class="sa-q-tags">';
-      html += '<span class="sa-q-type sa-q-type--purchase">Shop item</span>';
+      html += '<span class="sa-q-type sa-q-type--purchase">' + (d.purchase_kind === 'raffle_prize' ? 'Raffle prize' : 'Shop item') + '</span>';
       var slugText = esc(d.item_id || '');
       if (d.variant_name) slugText += ' \u00b7 ' + esc(d.variant_name);
       try { if (d.quantity && d.quantity > 1) slugText += ' \u00d7' + d.quantity; } catch (ignore) {}

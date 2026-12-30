@@ -33,6 +33,33 @@ def get_order_history(discord_id: str) -> dict:
             ).fetchall()
             purchases = [dict(r) for r in rows]
 
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raffle_entries'"
+            ).fetchone():
+                entries = {
+                    row["purchase_id"]: dict(row) for row in conn.execute(
+                        "SELECT e.purchase_id, r.drawn_at, "
+                        "CASE WHEN w.uuid IS NULL THEN 0 ELSE 1 END AS won "
+                        "FROM raffle_entries e JOIN raffle_rounds r "
+                        "ON r.cycle_id = e.cycle_id AND r.item_id = e.item_id "
+                        "JOIN bin_purchases p ON p.purchase_id = e.purchase_id "
+                        "LEFT JOIN raffle_winners w ON w.cycle_id = e.cycle_id "
+                        "AND w.item_id = e.item_id AND w.uuid = ? WHERE p.uuid = ?",
+                        (mc_uuid, mc_uuid),
+                    )
+                }
+                prizes = {row[0] for row in conn.execute(
+                    "SELECT prize_purchase_id FROM raffle_winners WHERE uuid = ?", (mc_uuid,),
+                )}
+                for purchase in purchases:
+                    entry = entries.get(purchase["purchase_id"])
+                    if entry:
+                        purchase["purchase_kind"] = "raffle_entry"
+                        purchase["raffle_drawn"] = bool(entry["drawn_at"])
+                        purchase["raffle_won"] = bool(entry["won"])
+                    elif purchase["purchase_id"] in prizes:
+                        purchase["purchase_kind"] = "raffle_prize"
+
             # Auction bids
             rows = conn.execute(
                 "SELECT b.bid_id, b.auction_id, b.amount, b.clean_ep_used, "
@@ -98,6 +125,10 @@ def request_refund(discord_id: str, purchase_id: str, reason: str) -> dict:
             return {"error": "This purchase does not belong to you"}
         if row["status"] != "fulfilled":
             return {"error": "Only fulfilled purchases can be refunded (current: " + row["status"] + ")"}
+        from shop.raffle import purchase_kind
+        kind, _ = purchase_kind(conn, purchase_id)
+        if kind:
+            return {"error": "Contact an admin about raffle ticket refunds before the draw"}
         # Check no existing pending refund for this user
         existing = conn.execute(
             "SELECT 1 FROM bin_purchases WHERE uuid = ? AND status = 'refund_pending'",
