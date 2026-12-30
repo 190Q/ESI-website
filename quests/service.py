@@ -346,27 +346,52 @@ def _snapshot_index(files: list[Path], when: _dt | None) -> int | None:
     return chosen if chosen is not None else 0
 
 
-def _metric_at_or_before(uuid: str, metric_key: str, when: _dt | None) -> int | None:
-    col = (_METRIC_COLUMNS.get(metric_key) or (None, None))[0]
-    if not col or not uuid or metric_key in _GUILD_RAID_COLUMNS:
-        return None
-    files = _snapshot_files()
-    index = _snapshot_index(files, when)
-    if index is None:
-        return None
-    chosen = files[index]
+def _starting_snapshot(files, start, read):
+    start_index = _snapshot_index(files, start)
+    if start_index is None:
+        return None, None, None
+    for index in range(start_index, len(files)):
+        try:
+            stat = files[index].stat()
+            if index != start_index and start and stat.st_mtime < start.timestamp():
+                continue
+            value = read(files[index], stat)
+        except (sqlite3.Error, OSError):
+            continue
+        if value is not None:
+            tracking_since = None
+            if start and stat.st_mtime > start.timestamp():
+                tracking_since = _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
+            return index, value, tracking_since
+    return None, None, None
+
+
+def _read_metric_snapshot(path: Path, uuid: str, col: str) -> int | None:
     try:
-        conn = sqlite3.connect(f"file:{chosen}?mode=ro", uri=True, timeout=5)
-        row = conn.execute(
-            f"SELECT {col} FROM player_stats WHERE LOWER(uuid) = LOWER(?) LIMIT 1",
-            (uuid,),
-        ).fetchone()
-        conn.close()
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as conn:
+            row = conn.execute(
+                f"SELECT {col} FROM player_stats WHERE LOWER(uuid) = LOWER(?) LIMIT 1",
+                (uuid,),
+            ).fetchone()
         if not row or row[0] is None:
             return None
         return int(row[0])
     except (sqlite3.Error, OSError, TypeError, ValueError):
         return None
+
+
+def _metric_progress_values(uuid: str, metric_key: str, start: _dt | None):
+    col = (_METRIC_COLUMNS.get(metric_key) or (None, None))[0]
+    if not col or not uuid or metric_key in _GUILD_RAID_COLUMNS:
+        return None, None, False, None
+    files = _snapshot_files()
+    index, start_val, tracking_since = _starting_snapshot(
+        files, start, lambda path, stat: _read_metric_snapshot(path, uuid, col),
+    )
+    if index is None:
+        return None, None, False, None
+    end_val = _read_metric_snapshot(files[-1], uuid, col)
+    return start_val, end_val, end_val is not None, tracking_since
 
 
 @lru_cache(maxsize=16384)
@@ -417,13 +442,15 @@ def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
     if not uuid or start is None:
         return None, None, False, None
     files = _snapshot_files()
-    start_index = _snapshot_index(files, start)
+    start_index, _, tracking_since = _starting_snapshot(
+        files, start,
+        lambda path, stat: _read_guild_raid_snapshot(str(path), uuid.lower(), stat.st_mtime_ns, stat.st_size),
+    )
     if start_index is None:
         return None, None, False, None
     col = _GUILD_RAID_COLUMNS[metric][0]
     value_index = 0 if col == "total_graids" else _GUILD_RAID_TYPES.index(col) + 1
     start_val = end_val = previous = previous_offset = previous_raw = previous_applied = None
-    tracking_since = None
     late_baseline = False
     reliable = True
     for index in range(start_index, len(files)):
@@ -439,11 +466,8 @@ def _guild_raid_progress_values(uuid: str, metric: str, start: _dt | None):
             continue
         values, offset, has_wtp_column = sample
         value = values[value_index]
-        if index == start_index and metric == "guild_raids_wtp":
-            if not has_wtp_column:
-                late_baseline = True
-            elif value is not None and stat.st_mtime > start.timestamp():
-                tracking_since = _dt.fromtimestamp(stat.st_mtime, _tz.utc).isoformat()
+        if index == start_index and metric == "guild_raids_wtp" and not has_wtp_column:
+            late_baseline = True
         if late_baseline and start_val is None:
             if value is None:
                 continue
@@ -507,9 +531,7 @@ def _progress_for_quest(quest: dict, uuid: str) -> dict:
             start = _parse_iso(quest.get("created_at"))
         start_val, end_val, reliable, tracking_since = _guild_raid_progress_values(uuid, metric, start)
     else:
-        start_val = _metric_at_or_before(uuid, metric, start)
-        end_val = _metric_at_or_before(uuid, metric, None)
-        reliable = start_val is not None and end_val is not None
+        start_val, end_val, reliable, tracking_since = _metric_progress_values(uuid, metric, start)
     if not reliable:
         progress = {
             "available": False,

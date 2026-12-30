@@ -233,7 +233,7 @@ class QuestServiceTests(unittest.TestCase):
                 {"title": "Tracked", "cadence": "monthly", "metric_key": "wars", "metric_target": 3}, "Manager"
             )["quest"]
             service.admin_set_quest_active(tracked["id"], "active", "Manager")
-            with patch.object(service, "_metric_at_or_before", side_effect=[10, 13]) as metric:
+            with patch.object(service, "_metric_progress_values", return_value=(10, 13, True, None)) as metric:
                 board = service.get_player_board("123")["quests"]
                 progress = next(item for item in board if item["id"] == tracked["id"])["progress"]
                 self.assertTrue(progress["complete"])
@@ -634,7 +634,7 @@ class QuestServiceTests(unittest.TestCase):
         for quest in (tracked, manual):
             service.admin_set_quest_active(quest["id"], "active", "Manager")
         with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
-             patch.object(service, "_metric_at_or_before", side_effect=[10, 14]), \
+             patch.object(service, "_metric_progress_values", return_value=(10, 14, True, None)), \
              patch.object(service, "_player_rank", return_value="recruit"), \
              patch.object(service, "admin_adjust_ep", return_value={}), \
              patch.object(service, "_award_quest_points", return_value={}), \

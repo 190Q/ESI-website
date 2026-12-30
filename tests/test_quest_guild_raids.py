@@ -29,7 +29,8 @@ class GuildRaidQuestTests(unittest.TestCase):
         service._read_guild_raid_snapshot.cache_clear()
         self.addCleanup(service._read_guild_raid_snapshot.cache_clear)
 
-    def snapshot(self, time, total, tcc, nol, notg, tna, *, wtp=0, legacy=False, offset=None, normal_raids=0):
+    def snapshot(self, time, total, tcc, nol, notg, tna, *, wtp=0, legacy=False, offset=None,
+                 normal_raids=0, wars=0, present=True):
         stamp = datetime.fromisoformat(time).replace(tzinfo=UTC)
         folder = self.root / stamp.strftime("api_%d-%m-%Y")
         folder.mkdir(exist_ok=True)
@@ -39,15 +40,17 @@ class GuildRaidQuestTests(unittest.TestCase):
                 "CREATE TABLE guild_raid_stats (username TEXT, uuid TEXT, total_graids INTEGER, "
                 "canyon_colossus INTEGER, orphions_nexus INTEGER, grootslangs INTEGER, nameless_anomaly INTEGER)"
             )
-            conn.execute(
-                "INSERT INTO guild_raid_stats VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("Player", "PLAYER-A", total, tcc, nol, notg, tna),
-            )
+            if present:
+                conn.execute(
+                    "INSERT INTO guild_raid_stats VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("Player", "PLAYER-A", total, tcc, nol, notg, tna),
+                )
             if not legacy:
                 conn.execute("ALTER TABLE guild_raid_stats ADD COLUMN wartorn_palace INTEGER")
                 conn.execute("UPDATE guild_raid_stats SET wartorn_palace = ?", (wtp,))
-            conn.execute("CREATE TABLE player_stats (uuid TEXT, raids_total INTEGER)")
-            conn.execute("INSERT INTO player_stats VALUES (?, ?)", ("PLAYER-A", normal_raids))
+            conn.execute("CREATE TABLE player_stats (uuid TEXT, raids_total INTEGER, wars INTEGER)")
+            if present:
+                conn.execute("INSERT INTO player_stats VALUES (?, ?, ?)", ("PLAYER-A", normal_raids, wars))
             if offset is not None:
                 conn.execute("CREATE TABLE graid_fault_offsets (username TEXT, uuid TEXT, offset INTEGER)")
                 conn.execute("INSERT INTO graid_fault_offsets VALUES (?, ?, ?)", ("Player", "PLAYER-A", offset))
@@ -158,6 +161,45 @@ class GuildRaidQuestTests(unittest.TestCase):
                 progress = service._progress_for_quest(quest, "player-a")
                 self.assertTrue(progress["available"])
                 self.assertEqual(progress["current"], expected)
+
+    def test_missing_player_at_cycle_start_uses_first_later_snapshot(self):
+        self.snapshot("2026-12-01T13:45:00", 0, 0, 0, 0, 0, wars=0)
+        self.snapshot("2026-12-01T13:59:00", 0, 0, 0, 0, 0, present=False)
+        self.snapshot("2026-12-14T23:59:00", 39, 2, 3, 30, 4, wars=70, normal_raids=196)
+        self.snapshot("2026-12-29T17:34:00", 63, 2, 3, 54, 4, wars=587, normal_raids=228)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 30, tzinfo=UTC)
+
+        with patch.object(service, "_dt", Clock), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player-a", "Player")), \
+             patch.object(service, "_send_quest_card"):
+            quests = []
+            for title, metric, target in (("Wars", "wars", 100), ("Guild raids", "guild_raids_total", 50)):
+                quest = service.admin_upsert_quest({
+                    "title": title, "cadence": "monthly",
+                    "metric_key": metric, "metric_target": target,
+                }, "Manager")["quest"]
+                service.admin_set_quest_active(quest["id"], "active", "Manager")
+                quests.append(quest)
+            board = {quest["title"]: quest for quest in service.get_player_board("123")["quests"]}
+            self.assertEqual((board["Wars"]["progress"]["current"], board["Wars"]["can_claim"]), (517, True))
+            self.assertEqual((board["Guild raids"]["progress"]["current"], board["Guild raids"]["can_claim"]),
+                             (24, False))
+            for quest in board.values():
+                self.assertEqual(quest["progress"]["tracking_since"], "2026-12-14T23:59:00+00:00")
+            claim = service.submit_claim("123", quests[0]["id"], "ep_le")["claim"]
+            self.assertEqual((claim["progress_start"], claim["progress_end"], claim["progress_delta"]), (70, 587, 517))
+            self.assertEqual(claim["progress_started_at"], "2026-12-14T23:59:00+00:00")
+            with self.assertRaises(service.QuestError):
+                service.submit_claim("123", quests[1]["id"], "ep_le")
+
+            self.snapshot("2026-12-29T17:40:00", 89, 2, 3, 80, 4, wars=587, normal_raids=254)
+            claim = service.submit_claim("123", quests[1]["id"], "ep_le")["claim"]
+            self.assertEqual((claim["progress_start"], claim["progress_end"], claim["progress_delta"]), (39, 89, 50))
+            self.assertEqual(claim["progress_started_at"], "2026-12-14T23:59:00+00:00")
 
     def test_offsets_correct_total_and_block_specific_raids(self):
         self.snapshot("2026-12-07T13:59:00", 100, 10, 10, 30, 10, offset=10)
