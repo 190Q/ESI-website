@@ -764,6 +764,41 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator(".su-username").inner_text(), "Alice")
         self.assertEqual(self.errors, [])
 
+    def test_new_quests_appear_first_and_keep_their_existing_order(self):
+        page = self.page
+        self.quest["is_new"] = False
+        self.extra_quests = [
+            dict(self.quest, id="new-first", title="New first", is_new=True),
+            dict(self.quest, id="old-second", title="Old second", cadence="monthly"),
+            dict(self.quest, id="new-second", title="New second", cadence="monthly", is_new=True),
+        ]
+        page.evaluate("""() => {
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        page.locator("[data-quest-view=new-first]").wait_for()
+
+        def order():
+            return page.locator("#questBoardContent [data-quest-view]").evaluate_all(
+                "buttons => buttons.map(button => button.dataset.questView)"
+            )
+
+        self.assertEqual(order(), ["new-first", "new-second", "first", "old-second"])
+        page.locator("[data-quest-filter=weekly]").click()
+        self.assertEqual(order(), ["new-first", "first"])
+        page.locator("[data-quest-filter=all]").click()
+
+        self.extra_quests[0]["is_new"] = False
+        page.evaluate("window.loadQuestBoard()")
+        page.wait_for_function(
+            "document.querySelector('#questBoardContent [data-quest-view]')?.dataset.questView === 'new-second'"
+        )
+        self.assertEqual(order(), ["new-second", "first", "new-first", "old-second"])
+        self.assertEqual(self.errors, [])
+
     def test_new_quest_ribbon_matches_shop_and_updates_on_refresh(self):
         page = self.page
         self.quest["is_new"] = True
@@ -776,7 +811,7 @@ class QuestBrowserTests(unittest.TestCase):
         }""")
         page.add_script_tag(path=ROOT / "js" / "quests.js")
         ribbon = page.locator(".quest-card").first.locator(".shop-card-ribbon--stock")
-        self.assertEqual(ribbon.inner_text(), "NEW QUEST")
+        self.assertEqual(ribbon.inner_text(), "NEW")
         self.assertEqual(page.locator(".shop-card-ribbon").count(), 1)
         self.assertEqual(ribbon.evaluate("el => getComputedStyle(el).position"), "absolute")
         self.assertEqual(ribbon.evaluate("el => getComputedStyle(el).pointerEvents"), "none")

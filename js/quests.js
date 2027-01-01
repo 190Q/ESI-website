@@ -280,7 +280,9 @@
 
   function renderCards() {
     if (!board) return;
-    var quests = (board.quests || []).filter(filterQuest);
+    var quests = (board.quests || []).filter(filterQuest).sort(function (a, b) {
+      return Number(!!b.is_new) - Number(!!a.is_new);
+    });
     var content = document.getElementById('questBoardContent');
     if (!content) return;
     content.innerHTML = '<div class="quest-grid">' +
