@@ -593,6 +593,76 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertTrue(page.locator(".su-drawer").is_visible())
         self.assertEqual(self.errors, [])
 
+    def test_quest_editor_only_saves_changes(self):
+        page = self.page
+        page.locator("[data-qa-edit=first]").click()
+        save = page.locator("#qaQuestForm [type=submit]")
+        self.assertTrue(save.is_hidden())
+        page.locator("#qaQuestForm").evaluate("""form => {
+            form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+        }""")
+        self.assertFalse(any(method == "PUT" and path == "/api/admin/quests/first"
+                             for method, path, _ in self.calls))
+
+        page.locator("#qaTitle").fill("Changed quest")
+        self.assertTrue(save.is_visible())
+        page.locator("#qaTitle").fill("First quest")
+        self.assertTrue(save.is_hidden())
+
+        page.locator("[name=once_only] + .settings-toggle-track").click()
+        self.assertTrue(save.is_visible())
+        page.locator("[name=once_only] + .settings-toggle-track").click()
+        self.assertTrue(save.is_hidden())
+
+        page.locator("#qaMetric + .cs-trigger").click()
+        page.locator(".cs-dropdown--open .cs-option").filter(has_text="Wars").click()
+        self.assertTrue(save.is_visible())
+        page.locator("#qa-metric_target").fill("3")
+        page.locator("#qaMetric + .cs-trigger").click()
+        page.locator(".cs-dropdown--open .cs-option").filter(has_text="None").click()
+        self.assertTrue(save.is_hidden())
+
+        rank = page.locator("[data-qa-rank=knight]")
+        rank.click()
+        self.assertTrue(save.is_visible())
+        rank.click()
+        rank.click()
+        self.assertTrue(save.is_hidden())
+
+        page.locator(".ie-tag-x").click()
+        self.assertTrue(save.is_visible())
+        page.locator("#qaTags").fill("existing")
+        page.locator("#qaTags").press("Enter")
+        self.assertTrue(save.is_hidden())
+        page.locator("#qaTags").fill("extra")
+        page.locator("#qaTags").press("Enter")
+        self.assertTrue(save.is_visible())
+        page.locator(".ie-tag-x").last.click()
+        self.assertTrue(save.is_hidden())
+
+        page.locator("#qaTitle").fill("Changed quest")
+        page.route("**/api/admin/quests/first",
+                   lambda route: route.fulfill(status=400, json={"error": "Save failed"}))
+        with page.expect_response(lambda response: response.url.endswith("/api/admin/quests/first") and
+                                  response.status == 400):
+            save.click()
+        page.wait_for_function("!document.querySelector('#qaQuestForm [type=submit]').disabled")
+        self.assertTrue(save.is_visible())
+        page.locator("#qaTitle").fill("First quest")
+        self.assertTrue(save.is_hidden())
+        page.unroute("**/api/admin/quests/first")
+        page.locator("#qaTitle").fill("Changed quest")
+        with page.expect_response(lambda response: response.url.endswith("/api/admin/quests/first") and
+                                  response.request.method == "PUT"):
+            save.click()
+        saved = [data for method, path, data in self.calls
+                 if method == "PUT" and path == "/api/admin/quests/first"][-1]
+        self.assertEqual(saved["title"], "Changed quest")
+        self.assertEqual(saved["tags"], ["existing"])
+        page.locator("#qaCreateBtn").click()
+        self.assertTrue(page.locator("#qaQuestForm [type=submit]").is_visible())
+        self.assertEqual(self.errors, [])
+
     def test_quest_visibility_editor(self):
         self.quest.update(visible_to_ranks=["knight", "!squire"],
                           joined_from="2026-01-01", joined_to="2026-01-31")

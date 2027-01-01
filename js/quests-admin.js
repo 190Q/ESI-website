@@ -1229,10 +1229,13 @@
       (viewOnly ? '' : '<button type="submit" class="shop-modal-btn shop-modal-btn--confirm">Save quest</button>') + '</div></form>'
     );
     var formElement = document.getElementById('qaQuestForm');
+    var submit = formElement.querySelector('[type="submit"]');
+    var baseline;
     formElement.querySelectorAll('[data-qa-rank]').forEach(function (chip) {
       chip.addEventListener('click', function () {
         var status = Number(chip.dataset.state);
         chip.dataset.state = status === 0 ? 1 : status === 1 ? -1 : 0;
+        updateSaveButton();
       });
     });
     var override = formElement.querySelector('[data-qa-override]');
@@ -1257,6 +1260,7 @@
         tagContainer.insertBefore(pill, tagInput);
       });
       tagInput.placeholder = tags.length || viewOnly ? '' : 'Type and press Space or Enter';
+      updateSaveButton();
     }
     function addTag() {
       var value = tagInput.value.replace(/,/g, '').trim().slice(0, 25);
@@ -1310,11 +1314,9 @@
       });
       return;
     }
-    formElement.addEventListener('submit', function (event) {
-      event.preventDefault();
-      if (tagInput.value.trim()) addTag();
-      var form = new FormData(event.currentTarget);
-      var payload = {
+    function readQuest() {
+      var form = new FormData(formElement);
+      return {
         title: form.get('title'),
         description: form.get('description'),
         cadence: form.get('cadence'),
@@ -1336,7 +1338,27 @@
         clear_legacy_schedule: form.get('clear_legacy_schedule') === 'on',
         allow_ep_alternative: form.get('allow_ep_alternative') === 'on',
       };
-      var submit = formElement.querySelector('[type="submit"]');
+    }
+    function updateSaveButton() {
+      if (editing && submit && baseline !== undefined && !submit.disabled) {
+        submit.style.display = JSON.stringify(readQuest()) === baseline ? 'none' : '';
+      }
+    }
+    if (editing) {
+      baseline = JSON.stringify(readQuest());
+      formElement.addEventListener('input', updateSaveButton);
+      formElement.addEventListener('change', updateSaveButton);
+      updateSaveButton();
+    }
+    formElement.addEventListener('submit', function (event) {
+      event.preventDefault();
+      if (submit.disabled) return;
+      if (tagInput.value.trim()) addTag();
+      var payload = readQuest();
+      if (editing && JSON.stringify(payload) === baseline) {
+        updateSaveButton();
+        return;
+      }
       submit.disabled = true;
       var save = editing
         ? put('/api/admin/quests/' + encodeURIComponent(quest.id), payload)
@@ -1349,6 +1371,7 @@
       }).catch(function (error) {
         showToast(error.message || 'Unable to save quest.', 'warn');
         submit.disabled = false;
+        updateSaveButton();
       });
     });
   }
