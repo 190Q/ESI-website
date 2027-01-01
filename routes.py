@@ -307,10 +307,25 @@ _threading.Thread(target=_audit_bot_permissions, daemon=True).start()
 
 # cache service helpers
 
+class _ActivityCacheBusy(Exception):
+    pass
+
+
+@app.errorhandler(_ActivityCacheBusy)
+def _activity_cache_busy(_exc):
+    response = jsonify({"error": "Activity data is busy. Please try again."})
+    response.status_code = 503
+    response.headers["Retry-After"] = "5"
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def _fetch_cache(path, timeout=5):
     """Fetch JSON from the cache service. Returns dict/list or None on failure."""
     try:
         resp = requests.get(f"{CACHE_URL}{path}", timeout=timeout)
+        if resp.status_code == 503:
+            raise _ActivityCacheBusy
         if resp.ok:
             return resp.json()
     except (requests.RequestException, ValueError):

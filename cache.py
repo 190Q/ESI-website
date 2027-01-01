@@ -42,6 +42,13 @@ _HOURS_CACHE_MAX = 6000
 _nonguild_pt_cache = {}
 _nonguild_pt_lock  = threading.Lock()
 _NONGUILD_PT_TTL   = 300
+_nonguild_pt_slots = threading.BoundedSemaphore(2)
+
+
+class _PlaytimeCacheBusy(Exception):
+    pass
+
+
 def _parse_int_env(name, default, minimum=0):
     raw = (os.environ.get(name) or "").strip()
     if not raw:
@@ -69,6 +76,19 @@ def _publish_bulk_playtime(data, debug=None):
     payload = app.json.response(data).get_data()
     with _bulk_playtime_lock:
         _bulk_playtime_cache.update(data=data, json=payload, debug=debug, ts=time())
+
+
+def _matching_playtime_rows(conn, usernames):
+    names = tuple(usernames)
+    for start in range(0, len(names), 900):
+        batch = names[start:start + 900]
+        placeholders = ", ".join("?" for _ in batch)
+        # Non-ASCII names still need Python's Unicode-aware lowercasing.
+        query = (
+            f"SELECT username, playtime_seconds FROM playtime WHERE LOWER(username) IN ({placeholders}) "
+            "OR length(username) != length(CAST(username AS BLOB))"
+        )
+        yield from conn.execute(query, batch)
 
 
 def _compute_bulk_playtime():
@@ -180,22 +200,18 @@ def _compute_bulk_playtime():
                 if cached is not None:
                     return cached
             try:
-                c = _sqlite3.connect(db_path, check_same_thread=False)
-                rows = c.execute(
-                    "SELECT username, playtime_seconds FROM playtime"
-                ).fetchall()
-                c.close()
                 res = {}
-                for row in rows:
-                    if not row[0]:
-                        continue
-                    r_low = row[0].lower()
-                    if r_low in username_set:
-                        pts = round((row[1] or 0) / 3600, 1)
-                        uid = name_to_uuid.get(r_low)
-                        if uid:
-                            res[uid] = max(res.get(uid, 0.0), pts)
-                        res[r_low] = max(res.get(r_low, 0.0), pts)
+                with closing(_sqlite3.connect(db_path, check_same_thread=False)) as c:
+                    for row in _matching_playtime_rows(c, username_set):
+                        if not row[0]:
+                            continue
+                        r_low = row[0].lower()
+                        if r_low in username_set:
+                            pts = round((row[1] or 0) / 3600, 1)
+                            uid = name_to_uuid.get(r_low)
+                            if uid:
+                                res[uid] = max(res.get(uid, 0.0), pts)
+                            res[r_low] = max(res.get(r_low, 0.0), pts)
                 if key is not None:
                     with _hours_cache_lock:
                         if len(_hours_cache) >= _HOURS_CACHE_MAX:
@@ -1258,6 +1274,7 @@ def _compute_bulk_playtime():
 
 def _bulk_playtime_loop():
     """Re-crunches bulk playtime every BULK_PLAYTIME_REFRESH seconds."""
+    _warm_cache()
     while True:
         threading.Event().wait(BULK_PLAYTIME_REFRESH)
         started = time()
@@ -1368,16 +1385,40 @@ def cache_activity_debug():
     return jsonify({})
 
 
+def _playtime_lookup_query(ulow):
+    # Prefix ranges let SQLite use the existing case-sensitive username index.
+    prefixes = [""]
+    for char in ulow[:3]:
+        variants = (char, char.upper()) if "a" <= char <= "z" else (char,)
+        prefixes = [prefix + variant for prefix in prefixes for variant in variants]
+    ranges = " OR ".join("(username >= ? AND username < ?)" for _ in prefixes)
+    params = [ulow]
+    for prefix in prefixes:
+        params.extend((prefix, prefix + "\U0010ffff"))
+    return (
+        f"SELECT playtime_seconds FROM playtime WHERE LOWER(username) = ? AND ({ranges}) ORDER BY rowid LIMIT 1",
+        params,
+    )
+
+
 def _read_nonguild_playtime(ulow):
+    with _nonguild_pt_lock:
+        cached = _nonguild_pt_cache.get(ulow)
+        if cached and time() - cached[0] < _NONGUILD_PT_TTL:
+            return cached[1]
+
+    if not _nonguild_pt_slots.acquire(blocking=False):
+        raise _PlaytimeCacheBusy
+    try:
+        return _scan_nonguild_playtime(ulow)
+    finally:
+        _nonguild_pt_slots.release()
+
+
+def _scan_nonguild_playtime(ulow):
     """Read playtime history for a non-guild player from the raw playtime databases."""
     from datetime import datetime as _dt
     from concurrent.futures import ThreadPoolExecutor
-
-    now = time()
-    with _nonguild_pt_lock:
-        cached = _nonguild_pt_cache.get(ulow)
-        if cached and now - cached[0] < _NONGUILD_PT_TTL:
-            return cached[1]
 
     tracking_folder = os.path.join(_ESI_BOT_DIR, "databases", "playtime_tracking")
     if not os.path.isdir(tracking_folder):
@@ -1404,20 +1445,17 @@ def _read_nonguild_playtime(ulow):
 
     day_entries.sort(key=lambda x: x[0])
     day_entries = day_entries[-60:]
+    query, params = _playtime_lookup_query(ulow)
 
     def read_single(db_path):
         try:
-            c = _sqlite3.connect(db_path, check_same_thread=False)
-            row = c.execute(
-                "SELECT playtime_seconds FROM playtime WHERE LOWER(username) = ?",
-                (ulow,),
-            ).fetchone()
-            c.close()
+            with closing(_sqlite3.connect(db_path, check_same_thread=False)) as c:
+                row = c.execute(query, params).fetchone()
             return round(row[0] / 3600, 1) if row else 0.0
         except Exception:
             return 0.0
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=4) as ex:
         data = list(ex.map(read_single, [db for _, db in day_entries]))
 
     dates = [d.date().isoformat() for d, _ in day_entries]
@@ -1425,6 +1463,7 @@ def _read_nonguild_playtime(ulow):
     result = {"username": ulow, "data": data, "dates": dates} if has_data else None
 
     with _nonguild_pt_lock:
+        now = time()
         _nonguild_pt_cache[ulow] = (now, result)
         if len(_nonguild_pt_cache) > 500:
             cutoff = now - _NONGUILD_PT_TTL * 2
@@ -1465,7 +1504,14 @@ def cache_activity_member(username):
             pass
 
     # Fallback: read playtime from raw databases for non-guild players
-    result = _read_nonguild_playtime(ulow)
+    try:
+        result = _read_nonguild_playtime(ulow)
+    except _PlaytimeCacheBusy:
+        response = jsonify({"error": "Activity data is busy. Please try again."})
+        response.status_code = 503
+        response.headers["Retry-After"] = "5"
+        response.headers["Cache-Control"] = "no-store"
+        return response
     if result:
         return jsonify(result)
     return jsonify(None)
@@ -1510,7 +1556,6 @@ if __name__ == "__main__":
     print()
     print("  ESI Cache Service")
     print("  \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
-    threading.Thread(target=_warm_cache, daemon=True).start()
     threading.Thread(target=_bulk_playtime_loop, daemon=True).start()
     threading.Thread(target=_upload_cleanup_loop, daemon=True).start()
 
