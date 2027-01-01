@@ -354,7 +354,7 @@
       quest.cadence === 'static' ? 'Can be completed once per availability window.' : 'Can be completed once per cycle.';
     var verification = quest.verification === 'tracked'
       ? 'Progress is tracked automatically. Submit your claim for staff review after reaching the target.'
-      : 'Submit a proof link, an image or PDF, or a note for staff to review.';
+      : 'Submit a proof link, up to three images or a PDF, or a note for staff to review.';
     var target = !quest.progress && quest.verification === 'tracked' && Number(quest.metric_target) > 0
       ? '<p class="quest-detail-note">Target: ' + Number(quest.metric_target).toLocaleString('en-GB') + ' ' +
         esc(quest.metric_label || 'progress') + '</p>' : '';
@@ -429,6 +429,7 @@
   function openClaimModal(quest) {
     var backdrop = document.getElementById('questClaimBackdrop');
     if (!backdrop) return;
+    var selectedFiles = [];
     var needsProof = quest.verification === 'proof';
     var canChooseAllEp = !!quest.allow_ep_alternative && Number(quest.le_amount || 0) > 0 &&
       window.QuestArt.rewardText(quest, 'all_ep') !== 'No rewards';
@@ -450,10 +451,10 @@
           (needsProof
             ? '<label class="quest-form-label">Proof link<input id="questProofUrl" type="url" placeholder="https://..."></label>' +
               '<div class="quest-form-label"><span>Upload proof</span><div class="quest-file-control">' +
-              '<input class="quest-file-input" id="questProofFile" type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.avif,.pdf">' +
-              '<label class="quest-btn" for="questProofFile">Choose file</label>' +
+              '<input class="quest-file-input" id="questProofFile" type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.avif,.pdf" multiple>' +
+              '<label class="quest-btn" for="questProofFile">Choose files</label>' +
               '<span id="questProofFileName" aria-live="polite">No file selected</span></div>' +
-              '<small>Paste an image or choose an image or PDF, up to 5 MB. For video, use a link.</small></div>' +
+              '<small>Paste or choose up to 3 images, or choose one PDF. Each file can be up to 5 MB. For video, use a link.</small></div>' +
               '<label class="quest-form-label">Notes<textarea id="questProofNote" rows="4" placeholder="Explain how you completed the quest."></textarea></label>'
             : '<p class="quest-modal-note">Your tracked progress will be submitted for staff review.</p>') +
           '<div class="quest-modal-actions"><button type="button" class="quest-btn" id="questClaimCancel">Cancel</button>' +
@@ -468,8 +469,49 @@
       if (event.target === backdrop) closeClaimModal();
     };
     var proofFile = document.getElementById('questProofFile');
+    function renderFiles() {
+      var names = document.getElementById('questProofFileName');
+      names.innerHTML = selectedFiles.length ? selectedFiles.map(function (file, index) {
+        return '<span class="quest-file-item"><span>' + esc(file.name) + '</span>' +
+          '<button type="button" class="quest-file-remove" data-quest-remove-file="' + index +
+          '" aria-label="Remove ' + esc(file.name) + '"></button></span>';
+      }).join('') : 'No file selected';
+      names.querySelectorAll('[data-quest-remove-file]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var index = Number(button.getAttribute('data-quest-remove-file'));
+          selectedFiles.splice(index, 1);
+          renderFiles();
+          var next = names.querySelector('[data-quest-remove-file="' + Math.min(index, selectedFiles.length - 1) + '"]');
+          (next || proofFile).focus();
+        });
+      });
+    }
+    function addFiles(files) {
+      if (!files.length) return;
+      var pdf = files.some(function (file) { return /\.pdf$/i.test(file.name); });
+      if (files.some(function (file) { return !/\.(png|jpe?g|gif|webp|avif|pdf)$/i.test(file.name); })) {
+        showToast('Choose PNG, JPG, GIF, WebP, AVIF or PDF files.', 'warn');
+        return;
+      }
+      if (pdf && files.length > 1) {
+        showToast('Choose up to 3 images or one PDF.', 'warn');
+        return;
+      }
+      var next = pdf || (selectedFiles[0] && /\.pdf$/i.test(selectedFiles[0].name))
+        ? files : selectedFiles.concat(files);
+      if (next.length > 3) {
+        showToast('Choose up to 3 proof images.', 'warn');
+        return;
+      }
+      selectedFiles = next;
+      renderFiles();
+    }
     if (proofFile) proofFile.addEventListener('change', function () {
-      document.getElementById('questProofFileName').textContent = this.files.length ? this.files[0].name : 'No file selected';
+      addFiles(Array.from(this.files));
+      this.value = '';
+    });
+    if (proofFile) proofFile.addEventListener('quest-proof-add', function (event) {
+      if (!proofFile.disabled) addFiles(event.detail);
     });
     document.getElementById('questClaimForm').addEventListener('submit', function (event) {
       event.preventDefault();
@@ -477,14 +519,16 @@
       var choice = event.currentTarget.querySelector('[name="rewardChoice"]:checked').value;
       var proofUrl = (document.getElementById('questProofUrl') || {}).value || '';
       var note = (document.getElementById('questProofNote') || {}).value || '';
-      var fileInput = document.getElementById('questProofFile');
       submit.disabled = true;
       submit.textContent = 'Submitting...';
-      uploadProof(fileInput && fileInput.files ? fileInput.files[0] : null)
-        .then(function (uploadedUrl) {
+      if (proofFile) proofFile.disabled = true;
+      event.currentTarget.querySelectorAll('[data-quest-remove-file]').forEach(function (button) { button.disabled = true; });
+      Promise.all(selectedFiles.map(uploadProof))
+        .then(function (uploadedUrls) {
           return post('/api/quests/' + encodeURIComponent(quest.id) + '/claim', {
             reward_choice: choice,
-            proof_url: uploadedUrl || proofUrl,
+            proof_url: proofUrl || uploadedUrls[0] || '',
+            proof_files: uploadedUrls,
             proof_note: note,
           });
         })
@@ -498,6 +542,10 @@
           showToast(error.message || 'Unable to submit claim.', 'warn');
           submit.disabled = false;
           submit.textContent = 'Submit claim';
+          if (proofFile) proofFile.disabled = false;
+          document.querySelectorAll('#questProofFileName [data-quest-remove-file]').forEach(function (button) {
+            button.disabled = false;
+          });
         });
     });
   }
@@ -617,10 +665,7 @@
           !(extension === 'jpg' && /\.jpeg$/i.test(file.name))) {
         file = new File([file], 'pasted-image.' + extension, { type: file.type });
       }
-      var files = new DataTransfer();
-      files.items.add(file);
-      proofFile.files = files.files;
-      proofFile.dispatchEvent(new Event('change', { bubbles: true }));
+      proofFile.dispatchEvent(new CustomEvent('quest-proof-add', { detail: [file] }));
       event.preventDefault();
       return;
     }

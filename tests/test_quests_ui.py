@@ -459,6 +459,51 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertTrue(page.locator("#qaContent").evaluate("el => el.scrollWidth <= el.clientWidth"))
         self.assertEqual(self.errors, [])
 
+    def test_queue_arranges_multiple_proof_images(self):
+        urls = [f"/uploads/{index:016x}_proof.png" for index in range(1, 4)]
+        self.queue = {
+            "pending_claims": [
+                {"id": "three", "username": "Alice", "quest_title": "Three images",
+                 "proof_url": urls[0], "proof_files": urls},
+                {"id": "two", "username": "Bob", "quest_title": "Two images",
+                 "proof_files": urls[:2]},
+                {"id": "missing-multiple", "username": "Carol", "quest_title": "Missing image",
+                 "proof_files": [urls[0], "/uploads/0123456789abcdef_missing.png", urls[2]]},
+            ],
+            "le_tickets": [],
+        }
+        page = self.page
+        page.evaluate("""() => {
+            window.state.loggedIn = false; window.questsAdminOnLogin();
+            window.state.loggedIn = true; window.questsAdminOnLogin();
+        }""")
+        page.locator("[data-qa-tab=queue]").click()
+        three = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="three"]'))
+        gallery = three.locator(".qa-proof-image-gallery--3")
+        self.assertEqual(gallery.locator("[data-qa-proof-image]").count(), 3)
+        self.assertTrue(gallery.evaluate("""gallery => {
+            const [first, second, third] = Array.from(gallery.children, el => el.getBoundingClientRect());
+            return first.left < second.left && Math.abs(first.top - second.top) < 1 &&
+                Math.abs(second.left - third.left) < 1 && second.bottom <= third.top &&
+                Math.abs(first.bottom - third.bottom) < 1;
+        }"""))
+        third = gallery.locator("[data-qa-proof-image]").nth(2)
+        third.click()
+        self.assertEqual(page.locator(".qa-proof-modal img").get_attribute("src"), urls[2])
+        page.keyboard.press("Escape")
+        self.assertTrue(third.evaluate("el => document.activeElement === el"))
+        two = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="two"]'))
+        self.assertEqual(two.locator(".qa-proof-image-gallery--2 [data-qa-proof-image]").count(), 2)
+        missing = page.locator(".sa-q-card").filter(has=page.locator('[data-qa-approve="missing-multiple"]'))
+        missing.locator(".qa-proof-image-error").nth(1).wait_for(state="visible")
+        self.assertTrue(missing.locator('[data-qa-proof-link="1"]').is_hidden())
+        self.assertTrue(missing.locator('[data-qa-proof-link="0"]').is_visible())
+        self.assertTrue(missing.locator('[data-qa-proof-link="2"]').is_visible())
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(gallery.evaluate("el => el.getBoundingClientRect().right <= innerWidth"))
+        self.assertTrue(page.locator("#qaContent").evaluate("el => el.scrollWidth <= el.clientWidth"))
+        self.assertEqual(self.errors, [])
+
     def test_proof_images_load_from_real_gateway(self):
         from werkzeug.serving import make_server
         with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
@@ -989,6 +1034,62 @@ class QuestBrowserTests(unittest.TestCase):
                 Math.abs(imageRect.height - artRect.height) < 1 &&
                 parseFloat(getComputedStyle(art.querySelector('.quest-art-requirement')).fontSize) >= 12;
         }"""))
+        self.assertEqual(self.errors, [])
+
+    def test_selecting_and_pasting_multiple_proof_images(self):
+        page = self.page
+        self.quest.update(can_claim=True)
+        page.evaluate("""() => {
+            window.showToast = (message, type) => { window.questToast = {message, type}; };
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        page.locator("[data-quest-claim=first]").click()
+        page.locator("#questProofFile").set_input_files([
+            {"name": "one.png", "mimeType": "image/png", "buffer": b"one"},
+            {"name": "two.png", "mimeType": "image/png", "buffer": b"two"},
+        ])
+        page.evaluate("""() => {
+            const clipboard = new DataTransfer();
+            clipboard.items.add(new File(['three'], 'three.png', {type: 'image/png'}));
+            document.body.dispatchEvent(new ClipboardEvent('paste', {
+                clipboardData: clipboard, bubbles: true, cancelable: true
+            }));
+        }""")
+        self.assertEqual(page.locator("[data-quest-remove-file]").count(), 3)
+        page.locator("#questProofFile").set_input_files(
+            {"name": "four.png", "mimeType": "image/png", "buffer": b"four"}
+        )
+        self.assertEqual(page.evaluate("window.questToast.message"), "Choose up to 3 proof images.")
+        self.assertEqual(page.locator("[data-quest-remove-file]").count(), 3)
+        page.get_by_role("button", name="Remove two.png").click()
+        page.locator("#questProofFile").set_input_files(
+            {"name": "four.png", "mimeType": "image/png", "buffer": b"four"}
+        )
+        self.assertEqual(page.locator("[data-quest-remove-file]").count(), 3)
+        page.locator("#questProofUrl").fill("https://example.com/video")
+        page.locator("#questProofNote").fill("Multiple images")
+        uploads = []
+
+        def upload(route):
+            uploads.append(route.request.post_data_buffer)
+            route.fulfill(content_type="application/json", body=json.dumps({
+                "url": f"/uploads/{len(uploads):016x}_proof.png",
+            }))
+
+        page.route("**/api/upload", upload)
+        page.locator("#questClaimForm [type=submit]").click()
+        page.locator("#questClaimBackdrop.open").wait_for(state="hidden")
+        self.assertEqual(len(uploads), 3)
+        self.assertTrue(all(any(f'filename="{name}"'.encode() in body for body in uploads)
+                            for name in ("one.png", "three.png", "four.png")))
+        claim = next(data for _, path, data in self.calls if path == "/api/quests/first/claim")
+        self.assertEqual(claim["proof_url"], "https://example.com/video")
+        self.assertEqual(len(claim["proof_files"]), 3)
+        self.assertEqual(claim["proof_note"], "Multiple images")
         self.assertEqual(self.errors, [])
 
     def test_pasted_proof_images_are_attached_and_submitted(self):

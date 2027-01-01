@@ -6,6 +6,7 @@ and exposes the results via HTTP for the routes service.
     python cache.py
 """
 
+import json
 import os
 import threading
 import sqlite3 as _sqlite3
@@ -1288,20 +1289,14 @@ def _cleanup_orphaned_uploads():
             conn.execute("BEGIN IMMEDIATE")
             claims = conn.execute(
                 """
-                SELECT c.proof_url, c.status, c.reviewed_at,
+                SELECT c.proof_url, c.proof_files, c.status, c.reviewed_at,
                        EXISTS (SELECT 1 FROM le_tickets t
                                WHERE t.claim_id = c.id AND t.status != 'paid')
-                FROM claims c WHERE c.proof_url IS NOT NULL
+                FROM claims c WHERE c.proof_url IS NOT NULL OR c.proof_files IS NOT NULL
                 """
             ).fetchall()
             protected = set()
-            for proof_url, status, reviewed_at, has_unpaid_ticket in claims:
-                try:
-                    path = unquote(urlsplit(proof_url).path)
-                except ValueError:
-                    continue
-                if not path.startswith("/uploads/"):
-                    continue
+            for proof_url, proof_files, status, reviewed_at, has_unpaid_ticket in claims:
                 try:
                     reviewed = datetime.fromisoformat((reviewed_at or "").replace("Z", "+00:00"))
                     if reviewed.tzinfo is None:
@@ -1310,7 +1305,18 @@ def _cleanup_orphaned_uploads():
                 except (ValueError, OverflowError, OSError):
                     retained = True
                 if status != "rewarded" or has_unpaid_ticket or retained:
-                    protected.add(path[len("/uploads/"):])
+                    files = json.loads(proof_files or "[]")
+                    if not isinstance(files, list):
+                        raise ValueError("Invalid quest proof files")
+                    for url in [proof_url] + files:
+                        if not isinstance(url, str):
+                            continue
+                        try:
+                            path = unquote(urlsplit(url).path)
+                        except ValueError:
+                            continue
+                        if path.startswith("/uploads/"):
+                            protected.add(path[len("/uploads/"):])
             for name in os.listdir(_UPLOAD_DIR):
                 path = os.path.join(_UPLOAD_DIR, name)
                 if name in protected:
@@ -1320,7 +1326,7 @@ def _cleanup_orphaned_uploads():
                         os.unlink(path)
                 except OSError:
                     pass
-    except (OSError, _sqlite3.Error) as exc:
+    except (OSError, ValueError, _sqlite3.Error) as exc:
         print(f"Upload cleanup skipped: {exc}", flush=True)
 
 

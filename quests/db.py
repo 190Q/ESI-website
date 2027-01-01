@@ -71,6 +71,7 @@ def ensure_schema() -> None:
                     reward_choice TEXT NOT NULL,
                     status TEXT NOT NULL,
                     proof_url TEXT,
+                    proof_files TEXT,
                     proof_note TEXT,
                     progress_start INTEGER,
                     progress_end INTEGER,
@@ -172,6 +173,7 @@ def ensure_schema() -> None:
             if "reward_error" not in columns:
                 conn.execute("ALTER TABLE claims ADD COLUMN reward_error TEXT")
             for column, kind in (
+                ("proof_files", "TEXT"),
                 ("progress_metric_key", "TEXT"),
                 ("progress_target", "INTEGER"),
                 ("progress_started_at", "TEXT"),

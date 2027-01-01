@@ -2899,6 +2899,7 @@ def quest_claim_submit(quest_id: str):
             body.get("reward_choice"),
             body.get("proof_url"),
             body.get("proof_note"),
+            proof_files=body.get("proof_files"),
             user_roles=user.get("roles") or [],
             join_dates_loader=_load_current_guild_join_dates,
         )
@@ -3074,7 +3075,15 @@ def admin_quests_claim_proof_file(claim_id):
         return err
     hr_access = _quest_hr_access(user, _quest_user_level(user, create_request=False)[0])
     claim = _queued_quest_claim(claim_id, include_pending=not hr_access)
-    match = _re.fullmatch(r"/uploads/([a-f0-9]{16}_[\w.-]+)", (claim or {}).get("proof_url") or "", _re.I)
+    proof_url = (claim or {}).get("proof_url") or ""
+    if "index" in request.args:
+        try:
+            index = int(request.args["index"])
+            files = (claim or {}).get("proof_files") or []
+            proof_url = files[index] if 0 <= index < len(files) else ""
+        except (TypeError, ValueError):
+            proof_url = ""
+    match = _re.fullmatch(r"/uploads/([a-f0-9]{16}_[\w.-]+)", proof_url, _re.I)
     if not match:
         return jsonify({"error": "Queued proof file not found"}), 404
     filename = match.group(1)

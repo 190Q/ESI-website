@@ -524,28 +524,47 @@
   function proofHtml(claim) {
     var links = [];
     var proofUrl = claim.proof_url || '';
-    var localProof = /^\/uploads\/[a-f0-9]{16}_[^/?#\s]+$/i.test(proofUrl);
-    var discordImage = /^https:\/\/cdn\.discordapp\.com\/[^?#]*\.(png|jpe?g|gif|webp|avif)(?:[?#]|$)/i.test(proofUrl);
-    var imageProof = (localProof && /\.(png|jpe?g|gif|webp|avif)$/i.test(proofUrl)) || discordImage;
-    var pdfProof = localProof && /\.pdf$/i.test(proofUrl);
-    if (imageProof || pdfProof) {
+    var proofUrls = Array.isArray(claim.proof_files) ? claim.proof_files.slice() : [];
+    if (proofUrl && proofUrls.indexOf(proofUrl) === -1) proofUrls.push(proofUrl);
+    var images = [];
+    var otherProofs = [];
+    proofUrls.forEach(function (url) {
+      var localProof = /^\/uploads\/[a-f0-9]{16}_[^/?#\s]+$/i.test(url);
+      var discordImage = /^https:\/\/cdn\.discordapp\.com\/[^?#]*\.(png|jpe?g|gif|webp|avif)(?:[?#]|$)/i.test(url);
+      if ((localProof && /\.(png|jpe?g|gif|webp|avif)$/i.test(url)) || discordImage) images.push(url);
+      else otherProofs.push(url);
+    });
+    if (images.length) {
       links.push('<div class="qa-proof-media"><div><strong>Submitted proof</strong></div>' +
-        (imageProof
-          ? '<button type="button" class="qa-proof-image-button" data-qa-proof-image="' + esc(proofUrl) +
+        '<div class="qa-proof-image-gallery qa-proof-image-gallery--' + images.length + '">' +
+        images.map(function (url, index) {
+          return '<div class="qa-proof-image-item"><button type="button" class="qa-proof-image-button" data-qa-proof-image="' + esc(url) +
             '" aria-label="Enlarge proof image for ' + esc(claim.username || 'this claim') + '">' +
-            '<img src="' + esc(proofUrl) + '" alt="Submitted quest proof" loading="lazy" referrerpolicy="no-referrer"></button>' +
-            '<span class="qa-proof-image-hint">Select the image to enlarge it.</span>' +
-            '<span class="qa-proof-image-error" hidden>Could not load the image. The file may be missing.</span>'
-          : '<iframe class="qa-proof-pdf" data-qa-proof-pdf src="' + esc(proofUrl) + '" title="Submitted quest proof PDF" loading="lazy"></iframe>' +
-            '<span class="qa-proof-pdf-error" hidden>Could not load the PDF. The file may be missing.</span>') +
-        '<a href="' + esc(proofUrl) + '" target="_blank" rel="noopener noreferrer">Open proof</a></div>');
-    } else if (/^https?:\/\//i.test(proofUrl) || localProof) {
-      if (/^https?:\/\//i.test(proofUrl)) {
-        links.push('<a href="' + esc(proofUrl) + '" target="_blank" rel="noopener noreferrer">Open proof link</a>');
-      } else {
-        links.push('<span>This proof file type cannot be displayed.</span>');
-      }
+            '<img src="' + esc(url) + '" alt="Submitted quest proof ' + (index + 1) +
+            '" loading="lazy" referrerpolicy="no-referrer"></button>' +
+            '<span class="qa-proof-image-error" hidden>Could not load the image. The file may be missing.</span></div>';
+        }).join('') + '</div>' +
+        '<span class="qa-proof-image-hint">Select ' + (images.length === 1 ? 'the image' : 'an image') + ' to enlarge it.</span>' +
+        '<div class="qa-proof-image-links">' + images.map(function (url, index) {
+          return '<a data-qa-proof-link="' + index + '" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' +
+            (images.length === 1 ? 'Open proof' : 'Open image ' + (index + 1)) + '</a>';
+        }).join('') + '</div></div>');
     }
+    otherProofs.forEach(function (url) {
+      var localProof = /^\/uploads\/[a-f0-9]{16}_[^/?#\s]+$/i.test(url);
+      if (localProof && /\.pdf$/i.test(url)) {
+        links.push('<div class="qa-proof-media"><div><strong>Submitted proof</strong></div>' +
+          '<iframe class="qa-proof-pdf" data-qa-proof-pdf src="' + esc(url) + '" title="Submitted quest proof PDF" loading="lazy"></iframe>' +
+          '<span class="qa-proof-pdf-error" hidden>Could not load the PDF. The file may be missing.</span>' +
+          '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">Open proof</a></div>');
+      } else if (/^https?:\/\//i.test(url)) {
+        links.push('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">Open proof link</a>');
+      } else if (localProof) {
+        links.push('<span>This proof file type cannot be displayed.</span>');
+      } else {
+        return;
+      }
+    });
     if (claim.proof_note) links.push('<span>Proof note: ' + esc(claim.proof_note).replace(/\r?\n/g, '<br>') + '</span>');
     if (claim.is_override) links.push('<span>Staff override' +
       (claim.override_note ? ': ' + esc(claim.override_note) : '') + '</span>');
@@ -652,11 +671,17 @@
     content.querySelectorAll('[data-qa-proof-image]').forEach(function (button) {
       var image = button.querySelector('img');
       image.addEventListener('error', function () {
+        var item = button.parentElement;
+        var gallery = item.parentElement;
+        var media = gallery.parentElement;
+        var index = Array.prototype.indexOf.call(gallery.children, item);
         button.hidden = true;
-        button.parentElement.querySelector('.qa-proof-image-hint').hidden = true;
-        button.parentElement.querySelector('.qa-proof-image-error').hidden = false;
+        item.querySelector('.qa-proof-image-error').hidden = false;
+        if (!gallery.querySelector('[data-qa-proof-image]:not([hidden])')) {
+          media.querySelector('.qa-proof-image-hint').hidden = true;
+        }
         if (button.getAttribute('data-qa-proof-image').indexOf('/uploads/') === 0) {
-          button.parentElement.querySelector('a').hidden = true;
+          media.querySelector('[data-qa-proof-link="' + index + '"]').hidden = true;
         }
       });
       button.addEventListener('click', function () {

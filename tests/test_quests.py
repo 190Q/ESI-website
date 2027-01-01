@@ -717,6 +717,82 @@ class QuestServiceTests(unittest.TestCase):
         self.assertTrue(legacy["progress_metric_inferred"])
         self.assertEqual((legacy["progress_metric_key"], legacy["progress_target"]), ("caves", 20))
 
+    def test_multiple_proof_files_are_saved_validated_and_retained(self):
+        import cache
+
+        with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
+            routes = importlib.import_module("routes")
+        names = [f"{index:016x}_proof.png" for index in range(1, 4)]
+        urls = ["/uploads/" + name for name in names]
+        for name in names:
+            path = os.path.join(self.temp.name, name)
+            with open(path, "wb") as file:
+                file.write(b"proof")
+            aged = datetime.now(timezone.utc).timestamp() - 7200
+            os.utime(path, (aged, aged))
+        quest = service.admin_upsert_quest({"title": "Multiple proof", "cadence": "weekly"}, "Manager")["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        user = {"id": "123", "roles": []}
+        with patch.object(service, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_send_quest_card"), \
+             patch.object(routes, "_require_quest_member", return_value=(user, None)), \
+             patch.object(routes, "_track_server"):
+            for files in (urls + [urls[0]], "invalid", ["/uploads/0123456789abcdef_proof.txt"],
+                          [urls[0], "/uploads/0123456789abcdef_proof.pdf"],
+                          [urls[0], "/uploads/0123456789abcdef_missing.png"]):
+                with self.subTest(files=files), self.assertRaises(service.QuestError):
+                    service.submit_claim("123", quest["id"], "ep_le", proof_files=files)
+            with self.assertRaisesRegex(service.QuestError, "up to 3"):
+                service.submit_claim("123", quest["id"], "ep_le",
+                                     proof_url="/uploads/0123456789abcdef_extra.png", proof_files=urls)
+            with routes.app.test_request_context(
+                "/api/quests/multiple-proof/claim", method="POST",
+                json={"reward_choice": "ep_le", "proof_url": "https://example.com/video", "proof_files": urls},
+            ):
+                response = routes.quest_claim_submit.__wrapped__(quest["id"])
+                claim = response.get_json()["claim"]
+            self.assertEqual(claim["proof_files"], urls)
+            self.assertEqual(service.list_player_claims("123")[0]["proof_files"], urls)
+            queued = service.admin_list_queue()["pending_claims"][0]
+            self.assertEqual(queued["proof_files"], urls)
+            self.assertEqual(queued["proof_url"], "https://example.com/video")
+            with patch.object(routes, "_UPLOAD_DIR", self.temp.name), \
+                 patch.object(routes, "_require_quest_admin", return_value=(user, None)), \
+                 patch.object(routes, "_quest_user_level", return_value=(1, False)), \
+                 patch.object(routes, "_quest_hr_access", return_value=False), \
+                 routes.app.test_request_context("/?index=2"):
+                preview = routes.admin_quests_claim_proof_file.__wrapped__(claim["id"])
+                try:
+                    self.assertEqual(preview.mimetype, "image/png")
+                    preview.direct_passthrough = False
+                    self.assertEqual(preview.get_data(), b"proof")
+                finally:
+                    preview.close()
+            with patch.object(cache, "_UPLOAD_DIR", self.temp.name), \
+                 patch.object(cache, "_QUESTS_DB", db._QUESTS_DB):
+                cache._cleanup_orphaned_uploads()
+                self.assertTrue(all(os.path.isfile(os.path.join(self.temp.name, name)) for name in names))
+                with service.db_conn(write=True) as conn:
+                    conn.execute("UPDATE claims SET status = 'rewarded', reviewed_at = ? WHERE id = ?",
+                                 ("2020-01-01T00:00:00+00:00", claim["id"]))
+                cache._cleanup_orphaned_uploads()
+                self.assertTrue(all(not os.path.exists(os.path.join(self.temp.name, name)) for name in names))
+
+    def test_legacy_proof_claims_survive_schema_upgrade(self):
+        quest = service.admin_upsert_quest({"title": "Legacy proof", "cadence": "weekly"}, "Manager")["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        with patch.object(service, "resolve_uuid_for_user", return_value=("player", "Alice")), \
+             patch.object(service, "_send_quest_card"):
+            service.submit_claim("123", quest["id"], "ep_le", proof_url="https://example.com/proof")
+        with service.db_conn(write=True) as conn:
+            conn.execute("ALTER TABLE claims DROP COLUMN proof_files")
+        with patch.object(db, "_init_done", False):
+            db.ensure_schema()
+            claim = service.list_player_claims("123")[0]
+        self.assertEqual(claim["proof_url"], "https://example.com/proof")
+        self.assertEqual(claim["proof_files"], [])
+
     def test_uploaded_claim_proofs_are_served_inline_by_gateway(self):
         import cache
 

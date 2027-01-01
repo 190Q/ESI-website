@@ -625,6 +625,16 @@ def _progress_for_quest(quest: dict, uuid: str, joined: _dt | None = None) -> di
     return progress
 
 
+def _claim_row(row) -> dict:
+    claim = row_to_dict(row)
+    try:
+        files = json.loads(claim.get("proof_files") or "[]")
+    except (TypeError, ValueError):
+        files = []
+    claim["proof_files"] = files if isinstance(files, list) else []
+    return claim
+
+
 def _claims_for_user(conn, discord_id: str, quest_id: str | None = None) -> list[dict]:
     if quest_id:
         rows = conn.execute(
@@ -636,7 +646,7 @@ def _claims_for_user(conn, discord_id: str, quest_id: str | None = None) -> list
             "SELECT * FROM claims WHERE discord_id = ? ORDER BY created_at DESC",
             (discord_id,),
         ).fetchall()
-    return [row_to_dict(r) for r in rows]
+    return [_claim_row(r) for r in rows]
 
 
 def _claim_in_window(claim: dict, quest: dict) -> bool:
@@ -1006,11 +1016,27 @@ def submit_claim(
     proof_url: str | None = None,
     proof_note: str | None = None,
     *,
+    proof_files=None,
     user_roles=None,
     join_dates_loader=None,
 ) -> dict:
     reward_choice = (reward_choice or "").strip().lower()
     proof_url = (proof_url or "").strip()
+    if proof_files is None:
+        proof_files = []
+    if not isinstance(proof_files, list) or len(proof_files) > 3:
+        raise QuestError("Choose up to 3 proof images")
+    if any(not isinstance(url, str) or not re.fullmatch(
+        r"/uploads/[a-f0-9]{16}_[\w.-]+\.(?:png|jpe?g|gif|webp|avif|pdf)", url, re.IGNORECASE,
+    ) for url in proof_files):
+        raise QuestError("Invalid proof file")
+    attachments = list(proof_files)
+    if proof_url.startswith("/uploads/") and proof_url not in attachments:
+        attachments.append(proof_url)
+    if len(attachments) > 3:
+        raise QuestError("Choose up to 3 proof images")
+    if len(attachments) > 1 and any(url.lower().endswith(".pdf") for url in attachments):
+        raise QuestError("Choose up to 3 images or one PDF")
     if reward_choice not in ("ep_le", "all_ep"):
         raise QuestError("reward_choice must be ep_le or all_ep")
     mc_uuid, mc_username = resolve_uuid_for_user(discord_id)
@@ -1053,10 +1079,12 @@ def submit_claim(
             if not progress.get("complete"):
                 raise QuestError("Quest progress is incomplete", 409)
         else:
-            if not proof_url and not (proof_note or "").strip():
+            if not proof_url and not proof_files and not (proof_note or "").strip():
                 raise QuestError("Proof is required", 400)
-        if proof_url.startswith("/uploads/"):
-            filename = proof_url[len("/uploads/"):]
+        for url in [proof_url] + proof_files:
+            if not url.startswith("/uploads/"):
+                continue
+            filename = url[len("/uploads/"):]
             if not re.fullmatch(r"[a-f0-9]{16}_[\w.-]+", filename, re.IGNORECASE) or not os.path.isfile(
                 os.path.join(_UPLOAD_DIR, filename)
             ):
@@ -1078,6 +1106,7 @@ def submit_claim(
             "reward_choice": reward_choice,
             "status": "pending",
             "proof_url": proof_url or None,
+            "proof_files": json.dumps(proof_files) if proof_files else None,
             "proof_note": (proof_note or "").strip()[:500] or None,
             "progress_start": (progress or {}).get("start"),
             "progress_end": (progress or {}).get("end"),
@@ -1107,14 +1136,14 @@ def submit_claim(
             """
             INSERT INTO claims (
                 id, quest_id, discord_id, uuid, username, reward_choice, status,
-                proof_url, proof_note, progress_start, progress_end, progress_delta,
+                proof_url, proof_files, proof_note, progress_start, progress_end, progress_delta,
                 progress_metric_key, progress_target, progress_started_at,
                 base_ep, le_amount, ep_per_le, converted_ep, quest_points,
                 quest_title, quest_cadence, quest_ends_at, is_override,
                 created_at, updated_at, rewarded_at
             ) VALUES (
                 :id, :quest_id, :discord_id, :uuid, :username, :reward_choice, :status,
-                :proof_url, :proof_note, :progress_start, :progress_end, :progress_delta,
+                :proof_url, :proof_files, :proof_note, :progress_start, :progress_end, :progress_delta,
                 :progress_metric_key, :progress_target, :progress_started_at,
                 :base_ep, :le_amount, :ep_per_le, :converted_ep, :quest_points,
                 :quest_title, :quest_cadence, :quest_ends_at, :is_override,
@@ -1141,6 +1170,7 @@ def submit_claim(
         fallback_text=f"Quest proof submitted for '{claim.get('quest_title')}'.",
     )
 
+    claim["proof_files"] = proof_files
     return {"ok": True, "claim": claim}
 
 
@@ -1391,13 +1421,13 @@ def admin_delete_quest(quest_id: str, actor: str) -> dict:
 
 def admin_list_queue() -> dict:
     with db_conn() as conn:
-        pending = [row_to_dict(r) for r in conn.execute(
+        pending = [_claim_row(r) for r in conn.execute(
             "SELECT c.*, q.metric_key AS current_metric_key, q.metric_target AS current_metric_target "
             "FROM claims c LEFT JOIN quests q ON q.id = c.quest_id "
             "WHERE c.status = 'pending' ORDER BY c.created_at ASC"
         ).fetchall()]
-        le_tickets = [row_to_dict(r) for r in conn.execute(
-            "SELECT t.*, c.quest_title, c.proof_url, c.proof_note, c.is_override, c.override_note, "
+        le_tickets = [_claim_row(r) for r in conn.execute(
+            "SELECT t.*, c.quest_title, c.proof_url, c.proof_files, c.proof_note, c.is_override, c.override_note, "
             "c.progress_start, c.progress_end, c.progress_delta, c.progress_metric_key, c.progress_target, "
             "c.progress_started_at, c.created_at AS claim_created_at, "
             "q.metric_key AS current_metric_key, q.metric_target AS current_metric_target "
@@ -1427,7 +1457,7 @@ def admin_review_claim(claim_id: str, action: str, actor: str, reason: str | Non
         row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         if not row:
             raise QuestError("Claim not found", 404)
-        claim = row_to_dict(row)
+        claim = _claim_row(row)
         if claim["status"] != "pending":
             raise QuestError("Claim is not pending", 409)
         now = _ISO()
