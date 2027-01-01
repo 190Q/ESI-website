@@ -764,6 +764,33 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertEqual(page.locator(".su-username").inner_text(), "Alice")
         self.assertEqual(self.errors, [])
 
+    def test_new_quest_ribbon_matches_shop_and_updates_on_refresh(self):
+        page = self.page
+        self.quest["is_new"] = True
+        self.extra_quests.append(dict(self.quest, id="old", title="Older quest", is_new=False))
+        page.evaluate("""() => {
+            const panel = document.createElement('section');
+            panel.id = 'panel-quests';
+            panel.className = 'active';
+            document.body.appendChild(panel);
+        }""")
+        page.add_script_tag(path=ROOT / "js" / "quests.js")
+        ribbon = page.locator(".quest-card").first.locator(".shop-card-ribbon--stock")
+        self.assertEqual(ribbon.inner_text(), "NEW QUEST")
+        self.assertEqual(page.locator(".shop-card-ribbon").count(), 1)
+        self.assertEqual(ribbon.evaluate("el => getComputedStyle(el).position"), "absolute")
+        self.assertEqual(ribbon.evaluate("el => getComputedStyle(el).pointerEvents"), "none")
+        for width in (1200, 390):
+            page.set_viewport_size({"width": width, "height": 850})
+            art = page.locator("[data-quest-view=first]")
+            art.click(position={"x": art.bounding_box()["width"] - 15, "y": 15})
+            page.locator("#questArtClose").click()
+
+        self.quest["is_new"] = False
+        page.evaluate("window.loadQuestBoard()")
+        page.locator(".shop-card-ribbon").wait_for(state="detached")
+        self.assertEqual(self.errors, [])
+
     def test_cycle_reset_refreshes_board_without_closing_claim(self):
         page = self.page
         self.quest.update(can_claim=True, all_ep_total=100)

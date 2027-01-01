@@ -137,6 +137,7 @@
       return '<span class="quest-art-reward--' + esc(part.colour) + '">' + esc(part.text) + '</span>';
     }).join(' &amp; ') || 'No rewards';
     return '<article class="quest-card">' +
+      (quest.is_new ? '<span class="shop-card-ribbon shop-card-ribbon--stock">New quest</span>' : '') +
       '<button type="button" class="quest-art-button" data-quest-view="' + esc(quest.id) +
         '" aria-label="Read full details for ' + esc(quest.title) + '">' +
         '<img class="quest-card-image" src="/images/questboard.png" alt="">' +

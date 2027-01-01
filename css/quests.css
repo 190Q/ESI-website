@@ -23,6 +23,7 @@
   grid-column: 1 / -1;
 }
 .quest-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   overflow: hidden;

@@ -257,7 +257,7 @@ def _quest_public(q: dict, *, now: _dt | None = None) -> dict:
     le_amount = int(q.get("le_amount") or 0)
     ep_per_le = _DONATION_LE_TO_EP_RATE
     converted = le_amount * ep_per_le
-    return {
+    result = {
         "id": q["id"],
         "title": q["title"],
         "description": q.get("description") or "",
@@ -286,6 +286,11 @@ def _quest_public(q: dict, *, now: _dt | None = None) -> dict:
         "window_open": window_open,
         "is_open": q.get("status") == "active" and window_open,
     }
+    if "introduced_at" in q:
+        introduced = _parse_iso(q["introduced_at"])
+        new_since = _cycle_bounds("weekly", now)[0] - _td(weeks=2)
+        result["is_new"] = bool(q.get("status") == "active" and introduced and new_since <= introduced <= now)
+    return result
 
 
 def _list_quest_rows(conn, *, include_inactive: bool = False) -> list[dict]:
@@ -297,7 +302,30 @@ def _list_quest_rows(conn, *, include_inactive: bool = False) -> list[dict]:
         rows = conn.execute(
             "SELECT * FROM quests WHERE status = 'active' ORDER BY sort_order ASC, created_at DESC"
         ).fetchall()
-    return [row_to_dict(r) for r in rows]
+    quests = [row_to_dict(r) for r in rows]
+    if not quests:
+        return quests
+    introductions = {}
+    logs = conn.execute(
+        "SELECT l.target_id, l.action, l.timestamp, l.details FROM quests q "
+        "CROSS JOIN quest_logs l ON l.target_id = q.id "
+        "WHERE l.action IN ('quest_created', 'quest_status') "
+        + ("" if include_inactive else "AND q.status = 'active' ")
+        + "ORDER BY l.id"
+    ).fetchall()
+    for log in logs:
+        if log["action"] == "quest_created":
+            introductions.pop(log["target_id"], None)
+        elif log["target_id"] not in introductions:
+            try:
+                details = json.loads(log["details"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(details, dict) and details.get("status") == "active":
+                introductions[log["target_id"]] = log["timestamp"]
+    for quest in quests:
+        quest["introduced_at"] = introductions.get(quest["id"]) or quest.get("created_at")
+    return quests
 
 
 def list_public_quests(discord_id: str = "", user_roles=None, join_dates_loader=None) -> list[dict]:

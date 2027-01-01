@@ -165,6 +165,48 @@ class QuestServiceTests(unittest.TestCase):
                                                  json={"reward_choice": "ep_le", "proof_note": "proof"}):
                 self.assertEqual(routes.quest_claim_submit.__wrapped__(qid)[1], 404)
 
+    def test_new_quests_follow_first_publication_and_weekly_resets(self):
+        def utc(value):
+            return datetime.fromisoformat(value + "+00:00")
+
+        class Clock(datetime):
+            current = utc("2026-11-01T12:00:00")
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current
+
+        with patch.object(service, "_dt", Clock), \
+             patch.object(service, "resolve_uuid_for_user", return_value=(None, None)):
+            ids = [
+                service.admin_upsert_quest({"title": cadence, "cadence": cadence}, "Manager")["quest"]["id"]
+                for cadence in ("weekly", "monthly", "static")
+            ]
+            Clock.current = utc("2026-12-07T13:59:59")
+            for qid in ids:
+                service.admin_set_quest_active(qid, "active", "Manager")
+            for method in (service.list_public_quests, lambda: service.get_player_board("123")["quests"]):
+                self.assertEqual([quest["is_new"] for quest in method()], [True, True, True])
+
+            Clock.current = utc("2026-12-21T13:59:59")
+            self.assertTrue(all(quest["is_new"] for quest in service.list_public_quests()))
+            Clock.current = utc("2026-12-21T14:00:00")
+            self.assertFalse(any(quest["is_new"] for quest in service.list_public_quests()))
+            service.admin_set_quest_active(ids[0], "archived", "Manager")
+            service.admin_set_quest_active(ids[0], "active", "Manager")
+            self.assertFalse(service.get_player_board("123")["quests"][0]["is_new"])
+
+            service.admin_delete_quest(ids[0], "Manager")
+            replacement = service.admin_upsert_quest({"title": "weekly", "cadence": "weekly"}, "Manager")["quest"]
+            self.assertEqual(replacement["id"], ids[0])
+            service.admin_set_quest_active(ids[0], "active", "Manager")
+            board = service.get_player_board("123")["quests"]
+            self.assertTrue(next(quest["is_new"] for quest in board if quest["id"] == ids[0]))
+
+            with service.db_conn(write=True) as conn:
+                conn.execute("DELETE FROM quest_logs WHERE target_id = ? AND action = 'quest_status'", (ids[1],))
+            self.assertFalse(next(quest["is_new"] for quest in service.list_public_quests() if quest["id"] == ids[1]))
+
     def test_cycle_boundaries_and_claim_rollover(self):
         def utc(value):
             return datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
