@@ -439,12 +439,13 @@
         '<h2 id="questClaimTitle">Claim ' + esc(quest.title) + '</h2>' +
         '<p>' + (canChooseAllEp ? 'Select the reward you want to receive.' : 'Confirm your quest claim.') + '</p>' +
         '<form id="questClaimForm">' +
-          '<label class="quest-choice"><input type="radio" name="rewardChoice" value="ep_le" checked>' +
+          '<label class="quest-choice"><input type="radio" name="rewardChoice" value="ep_le"' +
+          (canChooseAllEp ? '' : ' checked') + '>' +
           '<span><strong>' + window.QuestArt.rewardText(quest) + '</strong>' +
           (Number(quest.le_amount || 0) > 0 ? '<small>LE is collected from HR, Strat or Chief after approval.</small>' : '') +
           '</span></label>' +
           (canChooseAllEp
-            ? '<label class="quest-choice"><input type="radio" name="rewardChoice" value="all_ep">' +
+            ? '<label class="quest-choice"><input type="radio" name="rewardChoice" value="all_ep" checked>' +
               '<span><strong>' + window.QuestArt.rewardText(quest, 'all_ep') + '</strong>' +
               '<small>All LE converted to clean EP.</small></span></label>'
             : '') +

@@ -1326,7 +1326,11 @@ class QuestBrowserTests(unittest.TestCase):
         self.assertIn("Ends", page.locator(".quest-art-modal").inner_text())
         page.locator("#questDetailsClaim").click()
         self.assertEqual(page.locator(".quest-choice").count(), 2)
-        page.locator(".quest-choice").nth(1).click()
+        self.assertTrue(page.locator("[name=rewardChoice][value=all_ep]").is_checked())
+        page.locator("[name=rewardChoice][value=ep_le]").check()
+        self.assertTrue(page.locator("[name=rewardChoice][value=ep_le]").is_checked())
+        page.locator("#questClaimClose").click()
+        page.locator("[data-quest-claim=first]").click()
         self.assertTrue(page.locator("[name=rewardChoice][value=all_ep]").is_checked())
         page.locator("#questProofFile").set_input_files(
             {"name": "proof.png", "mimeType": "image/png", "buffer": b"test"}
@@ -1493,6 +1497,8 @@ class QuestBrowserTests(unittest.TestCase):
                 """, arg=expected.replace(" + ", " & "))
                 page.locator("[data-quest-claim=first]").click()
                 self.assertEqual(page.locator(".quest-choice strong").first.inner_text(), expected)
+                selected = "all_ep" if le else "ep_le"
+                self.assertTrue(page.locator(f"[name=rewardChoice][value={selected}]").is_checked())
                 self.assertNotRegex(page.locator("#questClaimForm").inner_text(), r"\b0 (?:EP|LE)\b")
                 page.locator("#questClaimClose").click()
                 page.locator("[data-quest-view=first]").click()
@@ -1527,6 +1533,14 @@ class QuestBrowserTests(unittest.TestCase):
                 self.assertEqual(page.locator("#qaOverrideReward option").first.inner_text(), expected)
                 self.assertEqual(page.locator("#qaOverrideReward option").count(), 2 if le else 1)
                 page.locator("[data-qa-modal-close]").first.click()
+        self.quest.update(base_ep=40, le_amount=4, all_ep_total=100, allow_ep_alternative=False)
+        page.evaluate("window.loadQuestBoard()")
+        page.wait_for_function("""() =>
+            document.querySelector('#panel-quests .quest-art-rewards')?.textContent === '40 EP & 4 LE'
+        """)
+        page.locator("[data-quest-claim=first]").click()
+        self.assertEqual(page.locator("[name=rewardChoice]").count(), 1)
+        self.assertTrue(page.locator("[name=rewardChoice][value=ep_le]").is_checked())
         self.assertEqual(self.errors, [])
 
     def test_manage_quests_reload_keeps_the_same_panel_and_shell(self):
