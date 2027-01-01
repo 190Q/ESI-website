@@ -10,11 +10,15 @@ import os
 import threading
 import sqlite3 as _sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
 from time import time, sleep
+from urllib.parse import unquote, urlsplit
 from flask import Flask, jsonify
 
 from config import (
     _BASE_DIR, _ESI_BOT_DIR, _API_TRACKING_DIR, _UPLOAD_DIR,
+    _QUESTS_DB,
     _safe_number, _is_player_api_off, _is_reactivation_spike,
     _get_latest_api_db, RESET_SPIKE_MIN_BY_METRIC,
     BULK_PLAYTIME_REFRESH, CACHE_PORT,
@@ -1271,25 +1275,53 @@ def _bulk_playtime_loop():
             )
 
 
-_UPLOAD_MAX_AGE = 3600  # orphaned uploads deleted after 1 hour
+_UPLOAD_MAX_AGE = 3600
+_QUEST_PROOF_RETENTION = 2 * 24 * 60 * 60
 
 
 def _cleanup_orphaned_uploads():
-    """Delete uploaded files older than _UPLOAD_MAX_AGE seconds."""
+    """Remove old uploads that are no longer needed by quest claims."""
     now = time()
     try:
-        for name in os.listdir(_UPLOAD_DIR):
-            path = os.path.join(_UPLOAD_DIR, name)
-            if not os.path.isfile(path):
-                continue
-            age = now - os.path.getmtime(path)
-            if age > _UPLOAD_MAX_AGE:
+        db_uri = Path(_QUESTS_DB).resolve().as_uri() + "?mode=rw"
+        with closing(_sqlite3.connect(db_uri, uri=True, timeout=15)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            claims = conn.execute(
+                """
+                SELECT c.proof_url, c.status, c.reviewed_at,
+                       EXISTS (SELECT 1 FROM le_tickets t
+                               WHERE t.claim_id = c.id AND t.status != 'paid')
+                FROM claims c WHERE c.proof_url IS NOT NULL
+                """
+            ).fetchall()
+            protected = set()
+            for proof_url, status, reviewed_at, has_unpaid_ticket in claims:
                 try:
-                    os.unlink(path)
+                    path = unquote(urlsplit(proof_url).path)
+                except ValueError:
+                    continue
+                if not path.startswith("/uploads/"):
+                    continue
+                try:
+                    reviewed = datetime.fromisoformat((reviewed_at or "").replace("Z", "+00:00"))
+                    if reviewed.tzinfo is None:
+                        reviewed = reviewed.replace(tzinfo=timezone.utc)
+                    retained = now - reviewed.timestamp() < _QUEST_PROOF_RETENTION
+                except (ValueError, OverflowError, OSError):
+                    retained = True
+                if status != "rewarded" or has_unpaid_ticket or retained:
+                    protected.add(path[len("/uploads/"):])
+            for name in os.listdir(_UPLOAD_DIR):
+                path = os.path.join(_UPLOAD_DIR, name)
+                if name in protected:
+                    continue
+                try:
+                    if os.path.isfile(path) and now - os.path.getmtime(path) > _UPLOAD_MAX_AGE:
+                        os.unlink(path)
                 except OSError:
                     pass
-    except OSError:
-        pass
+    except (OSError, _sqlite3.Error) as exc:
+        print(f"Upload cleanup skipped: {exc}", flush=True)
 
 
 def _upload_cleanup_loop():

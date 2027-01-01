@@ -19,6 +19,7 @@ from config import (
     _API_TRACKING_DIR,
     _DONATION_LE_TO_EP_RATE,
     _ESI_BOT_DIR,
+    _UPLOAD_DIR,
     _USERNAME_MATCHES_JSON,
     QUEST_BADGE_TIERS,
     _load_json_file,
@@ -981,6 +982,7 @@ def submit_claim(
     join_dates_loader=None,
 ) -> dict:
     reward_choice = (reward_choice or "").strip().lower()
+    proof_url = (proof_url or "").strip()
     if reward_choice not in ("ep_le", "all_ep"):
         raise QuestError("reward_choice must be ep_le or all_ep")
     mc_uuid, mc_username = resolve_uuid_for_user(discord_id)
@@ -1023,8 +1025,14 @@ def submit_claim(
             if not progress.get("complete"):
                 raise QuestError("Quest progress is incomplete", 409)
         else:
-            if not (proof_url or "").strip() and not (proof_note or "").strip():
+            if not proof_url and not (proof_note or "").strip():
                 raise QuestError("Proof is required", 400)
+        if proof_url.startswith("/uploads/"):
+            filename = proof_url[len("/uploads/"):]
+            if not re.fullmatch(r"[a-f0-9]{16}_[\w.-]+", filename, re.IGNORECASE) or not os.path.isfile(
+                os.path.join(_UPLOAD_DIR, filename)
+            ):
+                raise QuestError("The proof file is missing. Please upload it again.", 400)
 
         base_ep = int(quest.get("base_ep") or 0)
         le_amount = int(quest.get("le_amount") or 0)
@@ -1041,7 +1049,7 @@ def submit_claim(
             "username": mc_username or "",
             "reward_choice": reward_choice,
             "status": "pending",
-            "proof_url": (proof_url or "").strip() or None,
+            "proof_url": proof_url or None,
             "proof_note": (proof_note or "").strip()[:500] or None,
             "progress_start": (progress or {}).get("start"),
             "progress_end": (progress or {}).get("end"),

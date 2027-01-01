@@ -11797,20 +11797,6 @@ def upload_file():
     return jsonify({"ok": True, "url": url, "filename": filename})
 
 
-def _delete_upload(filename):
-    try:
-        path = os.path.join(_UPLOAD_DIR, os.path.basename(filename))
-        if os.path.isfile(path):
-            os.unlink(path)
-    except OSError:
-        pass
-
-
-def _delete_uploads_in_text(text):
-    for match in _re.finditer(r'/uploads/([^\s)"]+)', text or ""):
-        _delete_upload(match.group(1))
-
-
 # GitHub issue creation
 
 _ATTACH_RELEASE_TAG = "ticket-attachments"
@@ -11940,7 +11926,6 @@ def create_ticket():
             print(f"[TICKET] GitHub API error: {resp.status_code}", file=sys.stderr)
             return jsonify({"error": "Failed to create issue on GitHub"}), 502
         data = resp.json()
-        _delete_uploads_in_text(desc)
         return jsonify({"ok": True, "issue_url": data.get("html_url"), "issue_number": data.get("number")})
     except requests.RequestException as e:
         print(f"[TICKET] GitHub request failed: {e}", file=sys.stderr)

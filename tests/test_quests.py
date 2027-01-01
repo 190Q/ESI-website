@@ -676,6 +676,8 @@ class QuestServiceTests(unittest.TestCase):
         self.assertEqual((legacy["progress_metric_key"], legacy["progress_target"]), ("caves", 20))
 
     def test_uploaded_claim_proofs_are_served_inline_by_gateway(self):
+        import cache
+
         with patch("threading.Thread.start"), patch.dict("sys.modules", {"analytics": None}):
             routes = importlib.import_module("routes")
         with patch.object(logging, "FileHandler", return_value=logging.NullHandler()):
@@ -686,6 +688,7 @@ class QuestServiceTests(unittest.TestCase):
                    ("proof.txt", b"text", "application/octet-stream", "DENY"))
         with patch.object(routes, "_UPLOAD_DIR", self.temp.name), \
              patch.object(main, "_UPLOAD_DIR", self.temp.name), \
+             patch.object(service, "_UPLOAD_DIR", self.temp.name), \
              patch.object(routes, "DEV_MODE", True), \
              patch.object(routes, "_require_login", return_value=(user, None)), \
              patch.object(routes, "_require_quest_member", return_value=(user, None)), \
@@ -717,6 +720,12 @@ class QuestServiceTests(unittest.TestCase):
                         )) as submitted:
                             self.assertEqual(submitted.status_code, 200)
                             self.assertEqual(submitted.get_json()["claim"]["proof_url"], url)
+                        path = os.path.join(self.temp.name, url[len("/uploads/"):])
+                        aged = datetime.now(timezone.utc).timestamp() - 7200
+                        os.utime(path, (aged, aged))
+                        with patch.object(cache, "_UPLOAD_DIR", self.temp.name), \
+                             patch.object(cache, "_QUESTS_DB", db._QUESTS_DB):
+                            cache._cleanup_orphaned_uploads()
                         urls.append(url)
                     with closing(gateway_client.get(url)) as response:
                         self.assertEqual(response.status_code, 200)
@@ -734,6 +743,86 @@ class QuestServiceTests(unittest.TestCase):
             with closing(gateway_client.get("/uploads/0123456789abcdef_missing.png")) as response:
                 self.assertEqual(response.status_code, 404)
                 self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+
+    def test_quest_proof_cleanup_waits_for_approval_and_completed_rewards(self):
+        import cache
+
+        upload_dir = os.path.join(self.temp.name, "uploads")
+        os.mkdir(upload_dir)
+        now = datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()
+        names = {
+            name: f"{index:016x}_{name}.png"
+            for index, name in enumerate(
+                ("pending", "rejected", "recent", "mature", "unpaid", "shared", "invalid", "orphan", "fresh"), 1
+            )
+        }
+        for name, filename in names.items():
+            path = os.path.join(upload_dir, filename)
+            with open(path, "wb") as file:
+                file.write(b"proof")
+            timestamp = now if name == "fresh" else now - 10 * 86400
+            os.utime(path, (timestamp, timestamp))
+
+        quest = service.admin_upsert_quest(
+            {"title": "Proof retention", "cadence": "weekly", "base_ep": 0, "le_amount": 1, "quest_points": 0},
+            "Manager",
+        )["quest"]
+        service.admin_set_quest_active(quest["id"], "active", "Manager")
+        with patch.object(service, "_UPLOAD_DIR", upload_dir), \
+             patch.object(service, "resolve_uuid_for_user", side_effect=lambda user: ("player-" + user, user)), \
+             patch.object(service, "_player_rank", return_value="recruit"), \
+             patch.object(service, "admin_adjust_ep", return_value={}), \
+             patch.object(service, "_send_quest_card"):
+            claims = {}
+            for name in ("pending", "rejected", "recent", "mature", "unpaid", "shared", "invalid"):
+                choice = "ep_le" if name == "unpaid" else "all_ep"
+                claims[name] = service.submit_claim(
+                    name, quest["id"], choice, proof_url="/uploads/" + names[name],
+                )["claim"]
+            shared_pending = service.submit_claim(
+                "shared-pending", quest["id"], "all_ep", proof_url="/uploads/" + names["shared"],
+            )["claim"]
+            with self.assertRaisesRegex(service.QuestError, "upload it again"):
+                service.submit_claim("missing", quest["id"], "all_ep", proof_url="/uploads/0123456789abcdef_missing.png")
+            service.admin_review_claim(claims["rejected"]["id"], "reject", "Manager", "Missing details")
+            for name in ("recent", "mature", "unpaid", "shared", "invalid"):
+                service.admin_review_claim(claims[name]["id"], "approve", "Manager")
+            ticket = service.admin_list_queue()["le_tickets"][0]
+
+            def reviewed(seconds_ago):
+                return datetime.fromtimestamp(now - seconds_ago, timezone.utc).isoformat()
+
+            with service.db_conn(write=True) as conn:
+                for name in ("mature", "unpaid", "shared"):
+                    conn.execute("UPDATE claims SET reviewed_at = ? WHERE id = ?",
+                                 (reviewed(3 * 86400), claims[name]["id"]))
+                conn.execute("UPDATE claims SET reviewed_at = ? WHERE id = ?",
+                             (reviewed(2 * 86400 - 1), claims["recent"]["id"]))
+                conn.execute("UPDATE claims SET reviewed_at = 'invalid' WHERE id = ?", (claims["invalid"]["id"],))
+
+            with patch.object(cache, "_UPLOAD_DIR", upload_dir), \
+                 patch.object(cache, "_QUESTS_DB", db._QUESTS_DB), \
+                 patch.object(cache, "time", return_value=now) as clock:
+                with patch.object(cache, "_QUESTS_DB", os.path.join(self.temp.name, "missing.db")):
+                    cache._cleanup_orphaned_uploads()
+                self.assertTrue(os.path.isfile(os.path.join(upload_dir, names["orphan"])))
+                cache._cleanup_orphaned_uploads()
+                for name in ("pending", "rejected", "recent", "unpaid", "shared", "invalid", "fresh"):
+                    self.assertTrue(os.path.isfile(os.path.join(upload_dir, names[name])), name)
+                for name in ("mature", "orphan"):
+                    self.assertFalse(os.path.exists(os.path.join(upload_dir, names[name])), name)
+
+                service.admin_mark_le_paid(ticket["id"], "Manager")
+                service.admin_review_claim(shared_pending["id"], "approve", "Manager")
+                with service.db_conn(write=True) as conn:
+                    conn.execute("UPDATE claims SET reviewed_at = ? WHERE id = ?",
+                                 (reviewed(3 * 86400), shared_pending["id"]))
+                clock.return_value = now + 2
+                cache._cleanup_orphaned_uploads()
+                for name in ("recent", "unpaid", "shared"):
+                    self.assertFalse(os.path.exists(os.path.join(upload_dir, names[name])), name)
+                for name in ("pending", "rejected", "invalid"):
+                    self.assertTrue(os.path.isfile(os.path.join(upload_dir, names[name])), name)
 
     def test_gateway_upload_accepts_large_proof_with_spaces_in_filename(self):
         import threading
